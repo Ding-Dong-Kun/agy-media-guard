@@ -1,29 +1,39 @@
 #!/usr/bin/env python3
-"""Independent topmost floating pill + hover-expanded dashboard for agy-media-guard.
+"""Independent topmost floating pill + hover-expanded dashboard + Win32 system tray.
 
-100% standalone desktop window (Tkinter + Pillow/stdlib only):
+v1.0.1 architecture (100% standalone, zero host injection, zero external pip deps required):
 - Never touches Antigravity.exe, DevToolsActivePort, or any host process.
-- Reads only .cache/live_status.json, .cache/guard.jsonl, .cache/handoffs/, and config.json.
+- Mini pill has NO close 'x' (prevents accidental close while dragging).
+- Expanded panel 'x' ONLY collapses the panel & unpins (never closes the pill).
+- Hiding sends the pill cleanly to the Windows notification area (system tray) via
+  pure Win32 Shell_NotifyIconW, and stays instantly recallable via:
+    1) Left-clicking the green/yellow/red system tray icon (right-click for full menu);
+    2) Clicking the "召回浮条 / 隐藏浮条" button in AGY's right-hand Sidecar panel;
+    3) Automatic red-alert wakeup whenever a NEW 20 MB red stop occurs while hidden.
 - Lifecycle is bound to its parent AGY Sidecar PID via Win32 OpenProcess watchdog:
-  opens automatically when AGY starts the sidecar, and exits cleanly within ~1.5s
-  whenever AGY closes or the plugin is disabled.
+  opens automatically when AGY opens, and cleanly deletes tray icon & exits within ~1.5s
+  when AGY closes or the plugin is disabled.
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
+from ctypes import wintypes
 import json
 import math
 import os
 import re
+import struct
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Enable sharp Per-Monitor V2 DPI scaling on Windows BEFORE creating Tk root
 if os.name == "nt":
@@ -38,7 +48,7 @@ if os.name == "nt":
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from common import MB, PLUGIN_ROOT, force_utf8_stdio, get_cache_dir, get_config_path, load_config  # noqa: E402
+from common import MB, force_utf8_stdio, get_cache_dir, get_config_path, load_config  # noqa: E402
 
 TRANSPARENT_KEY = "#010203"
 BG_PILL = "#141922"
@@ -58,7 +68,7 @@ COL_RED_DIM = "#7f1d1d"
 COL_BLUE = "#38bdf8"
 COL_ACCENT_BTN = "#2563eb"
 
-PILL_W = 316
+PILL_W = 294
 PILL_H = 36
 PANEL_W = 396
 PANEL_H = 492
@@ -109,7 +119,6 @@ def is_pid_alive(pid: int) -> bool:
 
 
 def acquire_single_instance_lock(lock_path: Path) -> bool:
-    """Ensure only one floating pill exists per cache directory."""
     if lock_path.is_file():
         try:
             data = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -189,6 +198,377 @@ def fmt_time_local(iso_str: str) -> str:
         return "--:--:--"
 
 
+def _write_fallback_ico(path: Path, rgb: tuple[int, int, int]) -> None:
+    """Write a crisp 16x16 32-bit BGRA .ico using pure stdlib (no Pillow required)."""
+    w, h = 16, 16
+    r0, g0, b0 = rgb
+    pixels = bytearray()
+    cx, cy = 7.5, 7.5
+    # Bottom-up DIB pixel order
+    for y in range(h - 1, -1, -1):
+        for x in range(w):
+            dist = math.hypot(x - cx, y - cy)
+            if dist <= 5.2:
+                pixels += bytes((b0, g0, r0, 255))
+            elif dist <= 7.2:
+                pixels += bytes((34, 25, 20, 255))  # dark circular housing ring
+            else:
+                pixels += bytes((0, 0, 0, 0))
+    and_mask = b"\x00" * (h * 4)
+    bih = struct.pack("<IIIHHIIIIII", 40, w, h * 2, 1, 32, 0, len(pixels) + len(and_mask), 0, 0, 0, 0)
+    img_data = bih + bytes(pixels) + and_mask
+    icon_dir = struct.pack("<HHH", 0, 1, 1)
+    entry = struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(img_data), 6 + 16)
+    path.write_bytes(icon_dir + entry + img_data)
+
+
+def ensure_tray_icons(cache_dir: Path) -> dict[str, Path]:
+    """Generate crisp green/yellow/red .ico icons in .cache/tray_icons/."""
+    icon_dir = cache_dir / "tray_icons"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    specs = {
+        "green": (34, 197, 94),
+        "yellow": (245, 158, 11),
+        "red": (239, 68, 68),
+    }
+    paths: dict[str, Path] = {}
+    for level, rgb in specs.items():
+        p = icon_dir / f"tray_{level}_v1.ico"
+        paths[level] = p
+        if p.is_file() and p.stat().st_size > 100:
+            continue
+        try:
+            from PIL import Image, ImageDraw
+
+            size = 64
+            im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(im)
+            # Dark rounded badge housing with crisp subtle border
+            draw.rounded_rectangle((4, 4, size - 4, size - 4), radius=16, fill=(20, 25, 34, 255), outline=(64, 78, 99, 255), width=3)
+            # Outer soft glow ring
+            glow = (rgb[0], rgb[1], rgb[2], 95)
+            draw.ellipse((12, 12, size - 12, size - 12), fill=glow)
+            # Core status lamp
+            draw.ellipse((18, 18, size - 18, size - 18), fill=(rgb[0], rgb[1], rgb[2], 255))
+            # Subtle specular highlight
+            draw.ellipse((23, 22, 33, 32), fill=(255, 255, 255, 130))
+            im.save(p, format="ICO", sizes=[(16, 16), (32, 32)])
+        except Exception:
+            _write_fallback_ico(p, rgb)
+    return paths
+
+
+class Win32TrayIcon:
+    """Zero-dependency Windows system tray icon via Shell_NotifyIconW (x64-safe ctypes)."""
+
+    WM_NULL = 0x0000
+    WM_DESTROY = 0x0002
+    WM_CLOSE = 0x0010
+    WM_COMMAND = 0x0111
+    WM_USER = 0x0400
+    WM_TRAY = WM_USER + 20
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_RBUTTONUP = 0x0205
+
+    NIM_ADD = 0x00000000
+    NIM_MODIFY = 0x00000001
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x00000010
+    LR_DEFAULTSIZE = 0x00000040
+    MF_STRING = 0x00000000
+    MF_SEPARATOR = 0x00000800
+    TPM_RIGHTBUTTON = 0x0002
+    TPM_LEFTALIGN = 0x0000
+
+    CMD_TOGGLE_VIS = 1001
+    CMD_TOGGLE_PIN = 1002
+    CMD_RESET_POS = 1003
+    CMD_OPEN_CFG = 1004
+
+    def __init__(
+        self,
+        cache_dir: Path,
+        on_toggle_vis: Callable[[], None],
+        on_toggle_pin: Callable[[], None],
+        on_reset_pos: Callable[[], None],
+        on_open_cfg: Callable[[], None],
+        is_pill_visible_fn: Callable[[], bool],
+    ) -> None:
+        self.cache_dir = cache_dir
+        self.on_toggle_vis = on_toggle_vis
+        self.on_toggle_pin = on_toggle_pin
+        self.on_reset_pos = on_reset_pos
+        self.on_open_cfg = on_open_cfg
+        self.is_pill_visible_fn = is_pill_visible_fn
+
+        self.active = False
+        self.hwnd: int = 0
+        self.hicons: dict[str, int] = {}
+        self.current_level = "green"
+        self.current_tip = "AGY 媒体护盾（左键显隐浮条）"
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._stopped = False
+        self._wndproc_ref: Any = None
+        self._thread: threading.Thread | None = None
+        self._nid_cls: Any = None
+
+    def start(self) -> bool:
+        if os.name != "nt":
+            return False
+        self._thread = threading.Thread(target=self._run_loop, name="agy-tray-thread", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2.5)
+        return self.active
+
+    def _setup_winapi(self):
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", wintypes.HICON),
+            ]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT),
+                ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128),
+                ("dwState", wintypes.DWORD),
+                ("dwStateMask", wintypes.DWORD),
+                ("szInfo", wintypes.WCHAR * 256),
+                ("uVersion", wintypes.UINT),
+                ("szInfoTitle", wintypes.WCHAR * 64),
+                ("dwInfoFlags", wintypes.DWORD),
+            ]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+        user32.RegisterClassExW.restype = wintypes.ATOM
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.CreatePopupMenu.argtypes = []
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        user32.AppendMenuW.restype = wintypes.BOOL
+        user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, ctypes.c_void_p]
+        user32.TrackPopupMenu.restype = wintypes.BOOL
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        user32.DestroyMenu.restype = wintypes.BOOL
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = LRESULT
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterWindowMessageW.restype = wintypes.UINT
+        shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+        return user32, shell32, kernel32, WNDPROC, WNDCLASSEXW, NOTIFYICONDATAW, POINT
+
+    def _run_loop(self) -> None:
+        try:
+            user32, shell32, kernel32, WNDPROC, WNDCLASSEXW, NOTIFYICONDATAW, POINT = self._setup_winapi()
+            self._nid_cls = NOTIFYICONDATAW
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"AgyMediaGuardTray_{os.getpid()}_{id(self)}"
+            wm_taskbar_created = int(user32.RegisterWindowMessageW("TaskbarCreated") or 0)
+
+            icon_paths = ensure_tray_icons(self.cache_dir)
+            for lv, p in icon_paths.items():
+                hi = user32.LoadImageW(None, str(p), self.IMAGE_ICON, 0, 0, self.LR_LOADFROMFILE | self.LR_DEFAULTSIZE)
+                if hi:
+                    self.hicons[lv] = int(hi)
+
+            def add_icon(target_hwnd: int) -> bool:
+                nid = NOTIFYICONDATAW()
+                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+                nid.hWnd = target_hwnd
+                nid.uID = 1
+                nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+                nid.uCallbackMessage = self.WM_TRAY
+                nid.hIcon = self.hicons.get(self.current_level) or next(iter(self.hicons.values()), 0)
+                nid.szTip = self.current_tip[:127]
+                return bool(shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)))
+
+            def wndproc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+                if wm_taskbar_created and msg == wm_taskbar_created:
+                    self.active = add_icon(hwnd)
+                    return 0
+                if msg == self.WM_TRAY:
+                    ev = lparam & 0xFFFF
+                    if ev in (self.WM_LBUTTONUP, self.WM_LBUTTONDBLCLK):
+                        try:
+                            self.on_toggle_vis()
+                        except Exception:
+                            pass
+                        return 0
+                    if ev == self.WM_RBUTTONUP:
+                        try:
+                            hmenu = user32.CreatePopupMenu()
+                            vis_label = "隐藏浮条到托盘" if self.is_pill_visible_fn() else "显示桌面浮条"
+                            user32.AppendMenuW(hmenu, self.MF_STRING, self.CMD_TOGGLE_VIS, vis_label)
+                            user32.AppendMenuW(hmenu, self.MF_STRING, self.CMD_TOGGLE_PIN, "展开 / 钉住监控面板")
+                            user32.AppendMenuW(hmenu, self.MF_SEPARATOR, 0, None)
+                            user32.AppendMenuW(hmenu, self.MF_STRING, self.CMD_RESET_POS, "重置浮条到屏幕顶部")
+                            user32.AppendMenuW(hmenu, self.MF_STRING, self.CMD_OPEN_CFG, "打开配置文件 (config.json)")
+                            pt = POINT()
+                            user32.GetCursorPos(ctypes.byref(pt))
+                            user32.SetForegroundWindow(hwnd)
+                            user32.TrackPopupMenu(hmenu, self.TPM_LEFTALIGN | self.TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None)
+                            user32.PostMessageW(hwnd, self.WM_NULL, 0, 0)
+                            user32.DestroyMenu(hmenu)
+                        except Exception:
+                            pass
+                        return 0
+                elif msg == self.WM_COMMAND:
+                    cmd_id = wparam & 0xFFFF
+                    if cmd_id == self.CMD_TOGGLE_VIS:
+                        self.on_toggle_vis()
+                    elif cmd_id == self.CMD_TOGGLE_PIN:
+                        self.on_toggle_pin()
+                    elif cmd_id == self.CMD_RESET_POS:
+                        self.on_reset_pos()
+                    elif cmd_id == self.CMD_OPEN_CFG:
+                        self.on_open_cfg()
+                    return 0
+                elif msg == self.WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                elif msg == self.WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = WNDPROC(wndproc)
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = self._wndproc_ref
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            user32.RegisterClassExW(ctypes.byref(wc))
+
+            hwnd = user32.CreateWindowExW(0, cls_name, "AGY 媒体护盾托盘", 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not hwnd:
+                self._ready.set()
+                return
+            self.hwnd = int(hwnd)
+            self.active = add_icon(self.hwnd)
+            self._ready.set()
+
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self._ready.set()
+        finally:
+            self._cleanup_native()
+
+    def update(self, level: str, tip: str) -> None:
+        if os.name != "nt" or not self.active or not self.hwnd or not self._nid_cls:
+            return
+        with self._lock:
+            if level == self.current_level and tip == self.current_tip:
+                return
+            self.current_level = level
+            self.current_tip = tip
+            try:
+                nid = self._nid_cls()
+                nid.cbSize = ctypes.sizeof(self._nid_cls)
+                nid.hWnd = self.hwnd
+                nid.uID = 1
+                nid.uFlags = self.NIF_ICON | self.NIF_TIP
+                nid.hIcon = self.hicons.get(level) or next(iter(self.hicons.values()), 0)
+                nid.szTip = tip[:127]
+                ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(nid))
+            except Exception:
+                pass
+
+    def _cleanup_native(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self.active = False
+            if self.hwnd and self._nid_cls:
+                try:
+                    nid = self._nid_cls()
+                    nid.cbSize = ctypes.sizeof(self._nid_cls)
+                    nid.hWnd = self.hwnd
+                    nid.uID = 1
+                    ctypes.windll.shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(nid))
+                except Exception:
+                    pass
+            for hi in list(self.hicons.values()):
+                try:
+                    ctypes.windll.user32.DestroyIcon(hi)
+                except Exception:
+                    pass
+            self.hicons.clear()
+
+    def stop(self) -> None:
+        self._cleanup_native()
+        if os.name == "nt" and self.hwnd:
+            try:
+                ctypes.windll.user32.PostMessageW(self.hwnd, self.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+
 def read_snapshot(cache_dir: Path, cfg: dict[str, Any], selected_cid: str = "") -> dict[str, Any]:
     live_path = cache_dir / "live_status.json"
     live: dict[str, Any] = {
@@ -243,7 +623,6 @@ def read_snapshot(cache_dir: Path, cfg: dict[str, Any], selected_cid: str = "") 
             "last_summary": "媒体护盾已就位，发送消息自动刷新水位",
         }
 
-    # Logs (newest first)
     logs: list[dict[str, Any]] = []
     log_path = cache_dir / "guard.jsonl"
     if log_path.is_file():
@@ -257,7 +636,6 @@ def read_snapshot(cache_dir: Path, cfg: dict[str, Any], selected_cid: str = "") 
         except Exception:
             pass
 
-    # Latest handoff
     latest_handoff: dict[str, Any] | None = None
     h_dir = cache_dir / "handoffs"
     if h_dir.is_dir():
@@ -302,6 +680,7 @@ class MediaGuardFloatingPill:
         initial_conv_id: str = "",
         initial_expanded: bool = False,
         disable_parent_check: bool = False,
+        enable_tray: bool = True,
         pos_override: tuple[int, int] | None = None,
     ) -> None:
         self.parent_pid = parent_pid
@@ -312,6 +691,8 @@ class MediaGuardFloatingPill:
 
         self.pinned = False
         self.expanded = False
+        self.hidden_to_tray = False
+        self.shutting_down = False
         self.phase = 0.0
         self.drag_moved = False
         self.drag_start_x = 0
@@ -321,10 +702,14 @@ class MediaGuardFloatingPill:
         self.hover_enter_job: str | None = None
         self.hover_leave_job: str | None = None
         self.toast_job: str | None = None
-        self.closed_by_user = False
 
         self.cfg = load_config()
         self.snap = read_snapshot(self.cache_dir, self.cfg, self.selected_cid)
+
+        # Track red-alert edge transitions for one-shot auto-wakeup while hidden
+        self.last_red_stops = int((self.snap.get("stats") or {}).get("red_stops", 0))
+        self.last_level = self._current_level(self.snap)
+        self.last_control_seq = self._read_control_seq()
 
         self.root = tk.Tk()
         self.root.title("AGY 媒体护盾浮条")
@@ -336,7 +721,6 @@ class MediaGuardFloatingPill:
         except Exception:
             self.root.configure(bg=BG_PILL)
 
-        # Resolve initial screen placement (top-right area near AGY header bar)
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         if pos_override is not None:
@@ -347,7 +731,7 @@ class MediaGuardFloatingPill:
         self.pill_y = max(4, min(sh - PILL_H - 8, py))
         self.root.geometry(f"{PILL_W}x{PILL_H}+{self.pill_x}+{self.pill_y}")
 
-        # Build Pill Canvas
+        # Build Pill Canvas (NO 'x' button on pill body — prevents accidental close on drag!)
         self.pill_canvas = tk.Canvas(
             self.root,
             width=PILL_W,
@@ -365,7 +749,7 @@ class MediaGuardFloatingPill:
         self.pill_canvas.bind("<Button-3>", self._on_right_click)
         self.pill_canvas.bind("<Enter>", self._on_pointer_enter)
 
-        # Build Hover-Expanded Panel Toplevel (hidden initially)
+        # Build Hover-Expanded Panel Toplevel
         self.panel = tk.Toplevel(self.root)
         self.panel.withdraw()
         self.panel.overrideredirect(True)
@@ -374,16 +758,31 @@ class MediaGuardFloatingPill:
         self._build_panel_ui()
         self.panel.bind("<Enter>", self._on_pointer_enter)
 
-        # Right-click context menu
+        # Right-click menu
         self.menu = tk.Menu(self.root, tearoff=0, bg=BG_CARD, fg=FG_PRIMARY, activebackground=COL_ACCENT_BTN, activeforeground="#ffffff")
         self.menu.add_command(label="展开 / 钉住监控面板", command=self.toggle_pin)
+        self.menu.add_command(label="隐藏浮条到右下角托盘", command=self.hide_to_tray)
+        self.menu.add_separator()
         self.menu.add_command(label="重置到屏幕顶部默认位置", command=self.reset_position)
         self.menu.add_command(label="打开配置文件 (config.json)", command=self.open_config_file)
-        self.menu.add_separator()
-        self.menu.add_command(label="关闭本次浮条（下次随 AGY 重开）", command=self.dismiss_by_user)
+
+        # Start pure Win32 system tray icon
+        self.tray: Win32TrayIcon | None = None
+        if enable_tray and os.name == "nt":
+            self.tray = Win32TrayIcon(
+                cache_dir=self.cache_dir,
+                on_toggle_vis=lambda: self._dispatch_ui(self.toggle_visibility),
+                on_toggle_pin=lambda: self._dispatch_ui(self.show_and_pin),
+                on_reset_pos=lambda: self._dispatch_ui(self.reset_position),
+                on_open_cfg=lambda: self._dispatch_ui(self.open_config_file),
+                is_pill_visible_fn=lambda: not self.hidden_to_tray,
+            )
+            self.tray.start()
+            atexit.register(self.tray.stop)
 
         self._render_pill()
         self._render_panel()
+        self._sync_tray()
 
         # Force visible & topmost above any maximized window on Windows
         self.root.deiconify()
@@ -395,13 +794,51 @@ class MediaGuardFloatingPill:
 
         if initial_expanded:
             self.pinned = True
+            self._update_pin_btn()
             self._show_panel()
 
-        # Periodic loops
-        self.root.after(180, self._anim_tick)
-        self.root.after(220, self._hover_poll_tick)
-        self.root.after(1200, self._data_refresh_tick)
-        self.root.after(1500, self._lifecycle_watchdog_tick)
+        # Periodic loops (tracked per loop name so shutdown cancels cleanly without Tcl warnings)
+        self._loop_jobs: dict[str, str] = {}
+        self._schedule_loop(180, self._anim_tick)
+        self._schedule_loop(220, self._hover_poll_tick)
+        self._schedule_loop(300, self._control_poll_tick)
+        self._schedule_loop(1200, self._data_refresh_tick)
+        self._schedule_loop(1500, self._lifecycle_watchdog_tick)
+
+    def _schedule_loop(self, delay_ms: int, fn: Callable[[], None]) -> None:
+        if self.shutting_down:
+            return
+        try:
+            self._loop_jobs[fn.__name__] = self.root.after(delay_ms, fn)
+        except Exception:
+            pass
+
+    def _dispatch_ui(self, fn: Callable[[], None]) -> None:
+        if self.shutting_down:
+            return
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            pass
+
+    def _current_level(self, snap: dict[str, Any]) -> str:
+        sel = snap.get("selected") or {}
+        red_mb = max(1.0, float(snap.get("red_mb", 20.0)))
+        yellow_mb = float(snap.get("yellow_mb", 14.0))
+        wire_mb = float(sel.get("wire_bytes", 0)) / MB
+        return str(sel.get("level") or ("red" if wire_mb >= red_mb else ("yellow" if wire_mb >= yellow_mb else "green")))
+
+    def _control_file(self) -> Path:
+        return self.cache_dir / "pill_control.json"
+
+    def _read_control_seq(self) -> int:
+        p = self._control_file()
+        try:
+            if p.is_file():
+                return int(json.loads(p.read_text(encoding="utf-8")).get("seq", 0))
+        except Exception:
+            pass
+        return 0
 
     def _pos_file(self) -> Path:
         return self.cache_dir / "pill_pos.json"
@@ -419,7 +856,6 @@ class MediaGuardFloatingPill:
         return default_x, default_y
 
     def _write_runtime_telemetry(self) -> None:
-        """Record live Win32 HWND visibility & coordinates for deterministic diagnostics."""
         try:
             hwnd = 0
             visible = False
@@ -427,34 +863,35 @@ class MediaGuardFloatingPill:
             if os.name == "nt":
                 user32 = ctypes.windll.user32
                 hwnd = int(user32.GetParent(self.root.winfo_id()) or self.root.winfo_id())
-                visible = bool(user32.IsWindowVisible(hwnd))
+                visible = bool(user32.IsWindowVisible(hwnd)) and not self.hidden_to_tray
                 class RECT(ctypes.Structure):
                     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
                 rc = RECT()
                 if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
                     rect = [int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)]
+            else:
+                visible = not self.hidden_to_tray
             info = {
                 "pid": os.getpid(),
                 "parent_pid": self.parent_pid,
                 "hwnd": hwnd,
                 "visible": visible,
+                "hidden_to_tray": self.hidden_to_tray,
+                "tray_active": bool(self.tray and self.tray.active),
+                "level": self._current_level(self.snap),
                 "rect": rect,
                 "screen": [self.root.winfo_screenwidth(), self.root.winfo_screenheight()],
                 "updated_at": datetime.now().isoformat(),
             }
-            (self.cache_dir / "pill_runtime.json").write_text(
-                json.dumps(info, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            tmp = self.cache_dir / f"pill_runtime.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.cache_dir / "pill_runtime.json")
         except Exception:
             pass
 
     def _save_pos(self) -> None:
         try:
-            self._pos_file().write_text(
-                json.dumps({"x": self.pill_x, "y": self.pill_y}),
-                encoding="utf-8",
-            )
+            self._pos_file().write_text(json.dumps({"x": self.pill_x, "y": self.pill_y}), encoding="utf-8")
             self._write_runtime_telemetry()
         except Exception:
             pass
@@ -464,15 +901,13 @@ class MediaGuardFloatingPill:
         self.pill_x = max(20, sw - PILL_W - 260)
         self.pill_y = 6
         self.root.geometry(f"{PILL_W}x{PILL_H}+{self.pill_x}+{self.pill_y}")
+        if self.hidden_to_tray:
+            self.show_pill()
         self._save_pos()
         if self.expanded:
             self._reposition_panel()
 
     def _on_pill_press(self, event: tk.Event) -> None:
-        # Click on right close "×" hitbox
-        if event.x >= PILL_W - 26:
-            self.dismiss_by_user()
-            return
         self.drag_moved = False
         self.drag_start_x = event.x_root
         self.drag_start_y = event.y_root
@@ -494,11 +929,10 @@ class MediaGuardFloatingPill:
         if self.expanded:
             self._reposition_panel()
 
-    def _on_pill_release(self, event: tk.Event) -> None:
+    def _on_pill_release(self, _event: tk.Event) -> None:
         if self.drag_moved:
             self._save_pos()
-        elif event.x < PILL_W - 26:
-            # Click on pill body toggles pinned expanded panel
+        else:
             self.toggle_pin()
 
     def _on_right_click(self, event: tk.Event) -> None:
@@ -508,6 +942,8 @@ class MediaGuardFloatingPill:
             self.menu.grab_release()
 
     def _on_pointer_enter(self, _event: tk.Event | None = None) -> None:
+        if self.hidden_to_tray:
+            return
         if self.hover_leave_job:
             self.root.after_cancel(self.hover_leave_job)
             self.hover_leave_job = None
@@ -516,7 +952,7 @@ class MediaGuardFloatingPill:
 
     def _expand_from_hover(self) -> None:
         self.hover_enter_job = None
-        if self._pointer_in_widget_union(margin=12):
+        if not self.hidden_to_tray and self._pointer_in_widget_union(margin=12):
             self._show_panel()
 
     def _pointer_in_widget_union(self, margin: int = 12) -> bool:
@@ -540,6 +976,8 @@ class MediaGuardFloatingPill:
         return False
 
     def _hover_poll_tick(self) -> None:
+        if self.shutting_down:
+            return
         if self.expanded and not self.pinned:
             if self._pointer_in_widget_union(margin=14):
                 if self.hover_leave_job:
@@ -548,14 +986,57 @@ class MediaGuardFloatingPill:
             else:
                 if not self.hover_leave_job:
                     self.hover_leave_job = self.root.after(320, self._collapse_if_outside)
-        self.root.after(180, self._hover_poll_tick)
+        self._schedule_loop(180, self._hover_poll_tick)
 
     def _collapse_if_outside(self) -> None:
         self.hover_leave_job = None
         if not self.pinned and not self._pointer_in_widget_union(margin=14):
             self._hide_panel()
 
+    def collapse_panel(self) -> None:
+        """Expanded panel 'x' button: ONLY collapse the panel and unpin; NEVER close the pill."""
+        self.pinned = False
+        self._update_pin_btn()
+        self._hide_panel()
+
+    def hide_to_tray(self) -> None:
+        """Hide both pill and panel to the system tray (recallable anytime without restarting AGY)."""
+        self.pinned = False
+        self._update_pin_btn()
+        self._hide_panel()
+        self.hidden_to_tray = True
+        self.root.withdraw()
+        self.root.update_idletasks()
+        self._sync_tray()
+        self._write_runtime_telemetry()
+
+    def show_pill(self) -> None:
+        """Restore floating pill from tray and bring topmost."""
+        self.hidden_to_tray = False
+        self.root.geometry(f"{PILL_W}x{PILL_H}+{self.pill_x}+{self.pill_y}")
+        self.root.deiconify()
+        self.root.attributes("-topmost", True)
+        self.root.lift()
+        self._render_pill()
+        self.root.update_idletasks()
+        self.root.update()
+        self._sync_tray()
+        self._write_runtime_telemetry()
+
+    def toggle_visibility(self) -> None:
+        if self.hidden_to_tray:
+            self.show_pill()
+        else:
+            self.hide_to_tray()
+
+    def show_and_pin(self) -> None:
+        if self.hidden_to_tray:
+            self.show_pill()
+        self.toggle_pin()
+
     def toggle_pin(self) -> None:
+        if self.hidden_to_tray:
+            self.show_pill()
         if self.pinned:
             self.pinned = False
             self._update_pin_btn()
@@ -601,7 +1082,7 @@ class MediaGuardFloatingPill:
         outer = tk.Frame(self.panel, bg=BG_PANEL, padx=12, pady=10)
         outer.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Header
+        # Header: title + status pill + [钉住] [隐藏] [×仅收起]
         hdr = tk.Frame(outer, bg=BG_PANEL)
         hdr.pack(fill="x", pady=(0, 8))
 
@@ -613,11 +1094,18 @@ class MediaGuardFloatingPill:
         self.lbl_status_pill.pack(side="left", padx=(8, 0))
 
         self.btn_close_panel = tk.Button(
-            hdr, text="×", command=self.dismiss_by_user,
-            bg=BG_CARD_ALT, fg=FG_MUTED, activeforeground="#ffffff", activebackground="#dc2626",
+            hdr, text="×", command=self.collapse_panel,
+            bg=BG_CARD_ALT, fg=FG_MUTED, activeforeground="#ffffff", activebackground="#334155",
             bd=0, padx=6, pady=1, font=("Segoe UI", 9, "bold"), cursor="hand2",
         )
         self.btn_close_panel.pack(side="right", padx=(4, 0))
+
+        self.btn_hide_tray = tk.Button(
+            hdr, text="隐藏", command=self.hide_to_tray,
+            bg=BG_CARD_ALT, fg=FG_MUTED, activeforeground=FG_PRIMARY, activebackground=BG_CARD,
+            bd=0, padx=7, pady=2, font=("Microsoft YaHei UI", 8), cursor="hand2",
+        )
+        self.btn_hide_tray.pack(side="right", padx=(4, 0))
 
         self.btn_pin = tk.Button(
             hdr, text="钉住", command=self.toggle_pin,
@@ -704,7 +1192,7 @@ class MediaGuardFloatingPill:
         )
         self.btn_copy_handoff.pack(fill="x")
 
-        # Live Event Log Stream (latest 5 entries)
+        # Live Event Log Stream
         log_box = tk.Frame(outer, bg=BG_CARD, padx=9, pady=7, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
         log_box.pack(fill="x", pady=(0, 6))
         l_hdr = tk.Frame(log_box, bg=BG_CARD)
@@ -721,7 +1209,7 @@ class MediaGuardFloatingPill:
         # Footer Bar
         ftr = tk.Frame(outer, bg=BG_PANEL)
         ftr.pack(fill="x")
-        self.lbl_toast = tk.Label(ftr, text="拖动浮条可换位置 · 右键菜单", bg=BG_PANEL, fg=FG_MUTED, font=("Microsoft YaHei UI", 7))
+        self.lbl_toast = tk.Label(ftr, text="× 仅收起 · 隐藏后点托盘或侧边栏召回", bg=BG_PANEL, fg=FG_MUTED, font=("Microsoft YaHei UI", 7))
         self.lbl_toast.pack(side="left")
         tk.Button(
             ftr, text="改阈值", command=self.open_config_file,
@@ -736,6 +1224,18 @@ class MediaGuardFloatingPill:
             return COL_YELLOW, COL_YELLOW_DIM, "黄灯 · 建议交接新开"
         return COL_GREEN, COL_GREEN_DIM, "绿灯 · 安全运行"
 
+    def _sync_tray(self) -> None:
+        if not self.tray or not self.tray.active:
+            return
+        sel = self.snap["selected"]
+        red_mb = max(1.0, float(self.snap["red_mb"]))
+        wire_mb = float(sel.get("wire_bytes", 0)) / MB
+        level = self._current_level(self.snap)
+        lv_cn = "红灯" if level == "red" else ("黄灯" if level == "yellow" else "绿灯")
+        state_cn = "已隐藏·点此召回" if self.hidden_to_tray else "显示中·点此隐藏"
+        tip = f"AGY 媒体护盾 · {lv_cn} {wire_mb:.2f}/{red_mb:g}M（{state_cn}）"
+        self.tray.update(level, tip)
+
     def _render_pill(self) -> None:
         c = self.pill_canvas
         c.delete("all")
@@ -745,7 +1245,7 @@ class MediaGuardFloatingPill:
         red_mb = max(1.0, float(self.snap["red_mb"]))
         yellow_mb = float(self.snap["yellow_mb"])
         wire_mb = float(sel.get("wire_bytes", 0)) / MB
-        level = str(sel.get("level") or ("red" if wire_mb >= red_mb else ("yellow" if wire_mb >= yellow_mb else "green")))
+        level = self._current_level(self.snap)
         accent, _dim, _label = self._level_colors(level)
 
         border_col = COL_RED if level == "red" else (COL_YELLOW if level == "yellow" else BORDER_SUBTLE)
@@ -772,8 +1272,8 @@ class MediaGuardFloatingPill:
         # Divider 1
         c.create_line(118, 10, 118, PILL_H - 10, fill="#2d3748")
 
-        # Mini animated progress bar
-        bx1, by1, bx2, by2 = 126, 13, 190, PILL_H - 13
+        # Mini progress bar with 14M yellow tick
+        bx1, by1, bx2, by2 = 126, 13, 192, PILL_H - 13
         draw_rounded_rect(c, bx1, by1, bx2, by2, 4, fill="#222b38", outline="")
         ratio = max(0.0, min(1.0, wire_mb / red_mb))
         fill_w = max(0.0, (bx2 - bx1) * ratio)
@@ -781,14 +1281,13 @@ class MediaGuardFloatingPill:
             draw_rounded_rect(c, bx1, by1, bx1 + fill_w, by2, 4, fill=accent, outline="")
         elif fill_w > 0:
             c.create_rectangle(bx1, by1 + 1, bx1 + max(2, fill_w), by2 - 1, fill=accent, outline="")
-        # Yellow marker on mini gauge
         ym_x = bx1 + (bx2 - bx1) * max(0.1, min(0.95, yellow_mb / red_mb))
         c.create_line(ym_x, by1 - 1, ym_x, by2 + 1, fill=COL_YELLOW, width=1.5)
 
         # Divider 2
-        c.create_line(198, 10, 198, PILL_H - 10, fill="#2d3748")
+        c.create_line(200, 10, 200, PILL_H - 10, fill="#2d3748")
 
-        # Compact right badge: saved MB / blocked / red stop
+        # Compact right badge (clean trailing padding, NO accidental 'x')
         saved_mb = float(stats.get("bytes_saved", 0)) / MB
         blocked = int(stats.get("videos_blocked", 0))
         if level == "red":
@@ -803,31 +1302,22 @@ class MediaGuardFloatingPill:
             checks = int(stats.get("checks", 0))
             badge_txt, badge_col = f"巡检 {checks}", FG_MUTED
 
-        c.create_text(206, cy, anchor="w", text=badge_txt, fill=badge_col, font=("Microsoft YaHei UI", 8, "bold"))
-
-        # Subtle close "×" on far right
-        c.create_text(PILL_W - 14, cy, anchor="center", text="×", fill="#64748b", font=("Segoe UI", 10))
+        c.create_text(210, cy, anchor="w", text=badge_txt, fill=badge_col, font=("Microsoft YaHei UI", 8, "bold"))
 
     def _render_tower_and_gauge(self) -> None:
         sel = self.snap["selected"]
         red_mb = max(1.0, float(self.snap["red_mb"]))
         yellow_mb = float(self.snap["yellow_mb"])
         wire_mb = float(sel.get("wire_bytes", 0)) / MB
-        level = str(sel.get("level") or ("red" if wire_mb >= red_mb else ("yellow" if wire_mb >= yellow_mb else "green")))
+        level = self._current_level(self.snap)
         accent, _dim, _ = self._level_colors(level)
 
         speed = 2.6 if level == "red" else (1.7 if level == "yellow" else 0.9)
         pulse = 0.5 + 0.5 * math.sin(self.phase * speed)
 
-        # Traffic light tower
         tc = self.tower_canvas
         tc.delete("all")
-        lamps = [
-            ("red", 18, COL_RED),
-            ("yellow", 45, COL_YELLOW),
-            ("green", 72, COL_GREEN),
-        ]
-        for lname, ly, lcol in lamps:
+        for lname, ly, lcol in [("red", 18, COL_RED), ("yellow", 45, COL_YELLOW), ("green", 72, COL_GREEN)]:
             if lname == level:
                 hr = 10.5 + pulse * 3.0
                 tc.create_oval(18 - hr, ly - hr, 18 + hr, ly + hr, fill=blend_hex("#0b0f14", lcol, 0.28 + pulse * 0.25), outline="")
@@ -835,7 +1325,6 @@ class MediaGuardFloatingPill:
             else:
                 tc.create_oval(10, ly - 8, 26, ly + 8, fill="#222832", outline="#2f3744")
 
-        # Wide animated waterline gauge
         gc = self.gauge_canvas
         gc.delete("all")
         gw = max(240, gc.winfo_width() if gc.winfo_width() > 50 else 306)
@@ -845,7 +1334,6 @@ class MediaGuardFloatingPill:
         fw = (x2 - x1) * ratio
         if fw >= 6:
             draw_rounded_rect(gc, x1, y1, x1 + fw, y2, 5, fill=accent, outline="")
-            # Subtle shimmer sweep along filled portion
             sweep_pos = ((self.phase * 18) % max(24.0, fw + 24.0)) - 12.0
             sx1 = max(x1 + 2, x1 + sweep_pos)
             sx2 = min(x1 + fw - 2, sx1 + 22)
@@ -864,11 +1352,10 @@ class MediaGuardFloatingPill:
         sel = self.snap["selected"]
         stats = self.snap["stats"]
         red_mb = max(1.0, float(self.snap["red_mb"]))
-        yellow_mb = float(self.snap["yellow_mb"])
         wire_mb = float(sel.get("wire_bytes", 0)) / MB
         raw_mb = float(sel.get("raw_bytes", 0)) / MB
         remain_mb = max(0.0, red_mb - wire_mb)
-        level = str(sel.get("level") or ("red" if wire_mb >= red_mb else ("yellow" if wire_mb >= yellow_mb else "green")))
+        level = self._current_level(self.snap)
         accent, dim, pill_txt = self._level_colors(level)
 
         self.lbl_status_pill.configure(text=pill_txt, bg=dim, fg=accent)
@@ -881,13 +1368,11 @@ class MediaGuardFloatingPill:
 
         self._render_tower_and_gauge()
 
-        # Stats
         self.stat_vals["checks"].configure(text=str(int(stats.get("checks", 0))))
         self.stat_vals["saved"].configure(text=f"{float(stats.get('bytes_saved', 0)) / MB:.1f}M")
         self.stat_vals["blocked"].configure(text=str(int(stats.get("videos_blocked", 0))))
         self.stat_vals["red_stops"].configure(text=str(int(stats.get("red_stops", 0))))
 
-        # Top media
         for w in self.media_rows_frame.winfo_children():
             w.destroy()
         top_items = (sel.get("top_items") or [])[:3]
@@ -912,7 +1397,6 @@ class MediaGuardFloatingPill:
                 sz_txt = f"{float(it.get('raw_bytes', 0)) / MB:.1f}→{float(it.get('wire_bytes', 0)) / MB:.1f}M"
                 tk.Label(row, text=sz_txt, bg=BG_CARD_ALT, fg=FG_MUTED, font=("Consolas", 8)).pack(side="right")
 
-        # Handoff
         ho = self.snap.get("latest_handoff")
         if ho:
             hname = str(ho["name"])
@@ -928,7 +1412,6 @@ class MediaGuardFloatingPill:
             self.lbl_handoff_text.configure(text="撞红灯时自动秒出交接卡；平时说「帮我交接开新对话」即可生成。", fg=FG_MUTED)
             self.btn_copy_handoff.configure(state="disabled", bg="#263142")
 
-        # Logs
         for w in self.log_rows_frame.winfo_children():
             w.destroy()
         logs = (self.snap.get("logs") or [])[:5]
@@ -957,7 +1440,7 @@ class MediaGuardFloatingPill:
             self.root.after_cancel(self.toast_job)
         self.toast_job = self.root.after(
             2400,
-            lambda: self.lbl_toast.configure(text="拖动浮条可换位置 · 右键菜单", fg=FG_MUTED),
+            lambda: self.lbl_toast.configure(text="× 仅收起 · 隐藏后点托盘或侧边栏召回", fg=FG_MUTED),
         )
 
     def copy_latest_handoff(self) -> None:
@@ -990,19 +1473,28 @@ class MediaGuardFloatingPill:
         except Exception:
             self.show_toast(str(cfg_p))
 
-    def dismiss_by_user(self) -> None:
-        self.closed_by_user = True
-        if self.parent_pid > 0:
+    def shutdown(self) -> None:
+        if self.shutting_down:
+            return
+        self.shutting_down = True
+        for jid in list(getattr(self, "_loop_jobs", {}).values()):
             try:
-                (self.cache_dir / "pill_dismissed.json").write_text(
-                    json.dumps({"parent_pid": self.parent_pid, "ts": time.time()}),
-                    encoding="utf-8",
-                )
+                self.root.after_cancel(jid)
             except Exception:
                 pass
-        self.shutdown()
-
-    def shutdown(self) -> None:
+        if hasattr(self, "_loop_jobs"):
+            self._loop_jobs.clear()
+        for jid in (self.hover_enter_job, self.hover_leave_job, self.toast_job):
+            if jid:
+                try:
+                    self.root.after_cancel(jid)
+                except Exception:
+                    pass
+        if self.tray:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
         if self.lock_path:
             release_single_instance_lock(self.lock_path)
         try:
@@ -1012,36 +1504,81 @@ class MediaGuardFloatingPill:
             pass
 
     def _anim_tick(self) -> None:
-        self.phase += 0.28
-        self._render_pill()
-        if self.expanded:
-            self._render_tower_and_gauge()
-        self.root.after(180, self._anim_tick)
+        if self.shutting_down:
+            return
+        if not self.hidden_to_tray:
+            self.phase += 0.28
+            self._render_pill()
+            if self.expanded:
+                self._render_tower_and_gauge()
+        self._schedule_loop(180, self._anim_tick)
+
+    def _control_poll_tick(self) -> None:
+        """Poll .cache/pill_control.json for instant show/hide commands from AGY Sidecar."""
+        if self.shutting_down:
+            return
+        p = self._control_file()
+        try:
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                seq = int(d.get("seq", 0))
+                if seq > self.last_control_seq:
+                    self.last_control_seq = seq
+                    action = str(d.get("action") or "").lower()
+                    if action == "show":
+                        self.show_pill()
+                    elif action == "hide":
+                        self.hide_to_tray()
+                    elif action == "toggle":
+                        self.toggle_visibility()
+                    elif action == "shutdown":
+                        self.shutdown()
+                        return
+        except Exception:
+            pass
+        self._schedule_loop(300, self._control_poll_tick)
 
     def _data_refresh_tick(self) -> None:
+        if self.shutting_down:
+            return
         self.cfg = load_config()
         if not self.cfg.get("enable_floating_pill", True):
             self.shutdown()
             return
         self.snap = read_snapshot(self.cache_dir, self.cfg, self.selected_cid)
-        self._render_pill()
-        if self.expanded:
-            self._render_panel()
-        self.root.after(1200, self._data_refresh_tick)
+
+        cur_red_stops = int((self.snap.get("stats") or {}).get("red_stops", 0))
+        cur_level = self._current_level(self.snap)
+        is_new_red_event = (cur_red_stops > self.last_red_stops) or (cur_level == "red" and self.last_level != "red")
+        self.last_red_stops = cur_red_stops
+        self.last_level = cur_level
+
+        # Auto-wakeup floating pill when a NEW 20 MB red stop occurs while hidden in tray
+        if self.hidden_to_tray and is_new_red_event:
+            self.show_pill()
+
+        if not self.hidden_to_tray:
+            self._render_pill()
+            if self.expanded:
+                self._render_panel()
+        self._sync_tray()
+        self._write_runtime_telemetry()
+        self._schedule_loop(1200, self._data_refresh_tick)
 
     def _lifecycle_watchdog_tick(self) -> None:
+        if self.shutting_down:
+            return
         if not self.disable_parent_check and self.parent_pid > 0:
             if not is_pid_alive(self.parent_pid):
                 self.shutdown()
                 return
-        self.root.after(1500, self._lifecycle_watchdog_tick)
+        self._schedule_loop(1500, self._lifecycle_watchdog_tick)
 
     def run(self) -> None:
         self.root.mainloop()
 
 
 def _capture_hwnd_pil(hwnd: int, width: int, height: int):
-    """Capture a live Win32 window's exact rendered pixels via PrintWindow (no full-screen grab)."""
     from PIL import Image
 
     user32 = ctypes.windll.user32
@@ -1070,17 +1607,16 @@ def _capture_hwnd_pil(hwnd: int, width: int, height: int):
     old_bmp = gdi32.SelectObject(mem_dc, bmp)
     try:
         PW_RENDERFULLCONTENT = 2
-        ok = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
-        if not ok:
+        if not user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT):
             user32.PrintWindow(hwnd, mem_dc, 0)
 
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.biWidth = w
-        bmi.biHeight = -h  # top-down DIB
+        bmi.biHeight = -h
         bmi.biPlanes = 1
         bmi.biBitCount = 32
-        bmi.biCompression = 0  # BI_RGB
+        bmi.biCompression = 0
 
         buf = ctypes.create_string_buffer(w * h * 4)
         gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
@@ -1094,14 +1630,15 @@ def _capture_hwnd_pil(hwnd: int, width: int, height: int):
 
 def main() -> None:
     force_utf8_stdio()
-    parser = argparse.ArgumentParser(description="AGY Media Guard desktop floating pill")
+    parser = argparse.ArgumentParser(description="AGY Media Guard desktop floating pill + Win32 tray")
     parser.add_argument("--parent-pid", type=int, default=0, help="AGY sidecar parent PID to bind lifecycle")
     parser.add_argument("--cache-dir", default="", help="Optional cache directory override")
     parser.add_argument("--config", default="", help="Optional config.json override")
     parser.add_argument("--conv-id", default="", help="Optional conversation ID to display")
     parser.add_argument("--expanded", action="store_true", help="Start expanded and pinned")
+    parser.add_argument("--no-tray", action="store_true", help="Disable Windows system tray icon")
     parser.add_argument("--pos", default="", help="Optional x,y window position override")
-    parser.add_argument("--capture-out", default="", help="Capture real desktop screenshot(s) to path and exit (for /prove-it)")
+    parser.add_argument("--capture-out", default="", help="Capture real desktop screenshot to path and exit")
     parser.add_argument("--capture-delay-ms", type=int, default=450, help="Delay before capture in ms")
     args = parser.parse_args()
 
@@ -1131,13 +1668,14 @@ def main() -> None:
         initial_conv_id=args.conv_id,
         initial_expanded=args.expanded,
         disable_parent_check=bool(args.capture_out),
+        enable_tray=(not args.no_tray and not args.capture_out),
         pos_override=pos_override,
     )
 
+    capture_err: list[BaseException] = []
     if args.capture_out:
         out_path = Path(args.capture_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        capture_err: list[BaseException] = []
 
         def do_capture() -> None:
             try:
@@ -1147,7 +1685,6 @@ def main() -> None:
                 app.root.update()
                 root_hwnd = ctypes.windll.user32.GetParent(app.root.winfo_id()) or app.root.winfo_id()
                 pill_rgb = _capture_hwnd_pil(root_hwnd, app.root.winfo_width(), app.root.winfo_height())
-                # Mirror Windows DWM transparentcolor (#010203) key-out for crisp rounded pill corners
                 pill_rgba = pill_rgb.convert("RGBA")
                 px = pill_rgba.load()
                 for yy in range(pill_rgba.height):
@@ -1187,6 +1724,8 @@ def main() -> None:
     try:
         app.run()
     finally:
+        if app.tray:
+            app.tray.stop()
         if lock_path:
             release_single_instance_lock(lock_path)
 

@@ -2,7 +2,7 @@
   "command": "node",
   "args": ["main.mjs"],
   "env": {
-    "AGY_MEDIA_GUARD_REV": "3"
+    "AGY_MEDIA_GUARD_REV": "4"
   },
   "restart_policy": "always",
   "display_name": "媒体护盾",

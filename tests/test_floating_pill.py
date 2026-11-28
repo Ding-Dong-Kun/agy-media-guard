@@ -164,7 +164,7 @@ class TestFloatingPillE2E(unittest.TestCase):
             self.assertEqual(p.returncode, 0, f"Capture failed for {cid}: {p.stderr}")
             self.assertTrue(out_file.is_file(), f"Screenshot missing: {out_file}")
             with Image.open(out_file) as im:
-                self.assertGreater(im.width, 280)
+                self.assertGreater(im.width, 260)
                 self.assertGreater(im.height, 30 if not expanded else 400)
 
     def test_02_sidecar_lifecycle_opens_and_closes_with_agy(self) -> None:
@@ -319,6 +319,135 @@ class TestFloatingPillE2E(unittest.TestCase):
             self.assertFalse(app.pinned)
         finally:
             app.shutdown()
+
+    def test_05_panel_close_only_collapses_not_exits(self) -> None:
+        """Clicking expanded panel 'x' (collapse_panel) MUST only collapse panel and keep pill visible."""
+        iso_cache = self.tmp_root / "collapse_only_cache"
+        shutil.copytree(self.cache_dir, iso_cache)
+        os.environ["AGY_MEDIA_GUARD_CACHE_DIR"] = str(iso_cache)
+        os.environ["AGY_MEDIA_GUARD_CONFIG"] = str(self.cfg_path)
+
+        app = MediaGuardFloatingPill(
+            parent_pid=0,
+            cache_dir=iso_cache,
+            initial_conv_id="pill_green_01",
+            initial_expanded=True,
+            disable_parent_check=True,
+            enable_tray=False,
+            pos_override=(140, 80),
+        )
+        try:
+            self.assertTrue(app.expanded)
+            self.assertTrue(app.pinned)
+            self.assertFalse(app.hidden_to_tray)
+
+            app.collapse_panel()
+            self.assertFalse(app.expanded)
+            self.assertFalse(app.pinned)
+            self.assertFalse(app.hidden_to_tray)
+            self.assertFalse(app.shutting_down)
+            self.assertTrue(bool(app.root.winfo_exists()))
+        finally:
+            app.shutdown()
+
+    def test_06_hide_to_tray_sidecar_recall_and_red_auto_wakeup(self) -> None:
+        """Verify Win32 tray icon active, Sidecar control hide/recall, and one-shot red-alert auto-wakeup."""
+        iso_cache = self.tmp_root / "tray_recall_cache"
+        shutil.copytree(self.cache_dir, iso_cache)
+        iso_cfg = self.tmp_root / "tray_recall_cfg.json"
+        shutil.copy2(self.cfg_path, iso_cfg)
+
+        # Start in green state with red_stops=1
+        live_path = iso_cache / "live_status.json"
+        live = json.loads(live_path.read_text(encoding="utf-8"))
+        live["active_conversation_id"] = "pill_green_01"
+        live_path.write_text(json.dumps(live, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "floating_pill.py"),
+             "--parent-pid", str(os.getpid()),
+             "--cache-dir", str(iso_cache),
+             "--config", str(iso_cfg),
+             "--conv-id", "pill_green_01",
+             "--pos", "160,80"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        rt_path = iso_cache / "pill_runtime.json"
+        ctrl_path = iso_cache / "pill_control.json"
+
+        def wait_rt(pred, timeout=5.0) -> dict:
+            end = time.time() + timeout
+            last = {}
+            while time.time() < end:
+                if rt_path.is_file():
+                    try:
+                        last = json.loads(rt_path.read_text(encoding="utf-8"))
+                        if pred(last):
+                            return last
+                    except Exception:
+                        pass
+                time.sleep(0.12)
+            self.fail(f"Timed out waiting for pill_runtime condition; last={last}")
+            return last
+
+        try:
+            # 1) Initial visible + tray icons generated (and tray_active verified whenever taskbar exists)
+            import ctypes
+            has_taskbar = bool(ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None)) if os.name == "nt" else False
+            rt0 = wait_rt(lambda d: d.get("visible") is True and d.get("pid") == proc.pid)
+            for lv in ("green", "yellow", "red"):
+                self.assertTrue((iso_cache / "tray_icons" / f"tray_{lv}_v1.ico").is_file())
+            if has_taskbar:
+                self.assertTrue(rt0.get("tray_active"), f"Expected real Win32 tray icon active: {rt0}")
+            self.assertFalse(rt0.get("hidden_to_tray"))
+
+            # 2) Hide via Sidecar control channel -> hidden to tray while process stays alive
+            ctrl_path.write_text(json.dumps({"seq": 1, "action": "hide"}), encoding="utf-8")
+            rt1 = wait_rt(lambda d: d.get("hidden_to_tray") is True and d.get("visible") is False)
+            if has_taskbar:
+                self.assertTrue(rt1.get("tray_active"))
+            self.assertIsNone(proc.poll(), "Pill process must remain alive in tray when hidden")
+
+            # 3) Recall via Sidecar control channel -> visible again within ~0.3s
+            ctrl_path.write_text(json.dumps({"seq": 2, "action": "show"}), encoding="utf-8")
+            rt2 = wait_rt(lambda d: d.get("hidden_to_tray") is False and d.get("visible") is True)
+            self.assertTrue(rt2.get("visible"))
+
+            # 4) Hide again, then trigger a NEW 20 MB red stop -> MUST auto-wakeup floating pill!
+            ctrl_path.write_text(json.dumps({"seq": 3, "action": "hide"}), encoding="utf-8")
+            wait_rt(lambda d: d.get("hidden_to_tray") is True and d.get("visible") is False)
+
+            live2 = json.loads(live_path.read_text(encoding="utf-8"))
+            live2["stats"]["red_stops"] = int(live2["stats"].get("red_stops", 0)) + 1
+            live2["conversations"]["pill_green_01"]["level"] = "red"
+            live2["conversations"]["pill_green_01"]["wire_bytes"] = int(21.5 * MB)
+            live_path.write_text(json.dumps(live2, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            rt3 = wait_rt(lambda d: d.get("visible") is True and d.get("hidden_to_tray") is False, timeout=4.0)
+            self.assertEqual(rt3.get("level"), "red")
+
+            # 5) Hide AGAIN during the SAME red state -> MUST stay hidden (no whack-a-mole re-popup!)
+            ctrl_path.write_text(json.dumps({"seq": 4, "action": "hide"}), encoding="utf-8")
+            wait_rt(lambda d: d.get("hidden_to_tray") is True and d.get("visible") is False)
+            time.sleep(1.8)
+            rt4 = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertTrue(rt4.get("hidden_to_tray"), "Pill must NOT repeatedly re-popup during same red event")
+            self.assertFalse(rt4.get("visible"))
+        finally:
+            # Clean shutdown via config disable so Win32 tray NIM_DELETE runs cleanly
+            try:
+                c = json.loads(iso_cfg.read_text(encoding="utf-8"))
+                c["enable_floating_pill"] = False
+                iso_cfg.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+                proc.wait(timeout=4)
+            except Exception:
+                if proc.poll() is None:
+                    proc.kill()
+            if proc.stderr:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

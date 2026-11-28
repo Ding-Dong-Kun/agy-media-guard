@@ -323,6 +323,18 @@ async function main() {
     assert.notEqual(savedText, '0.00 MB', 'Expected real compressed image byte savings');
     const blockedCount = await cdp.eval(`document.getElementById('stat-blocked').textContent`);
     assert.equal(blockedCount, '1', 'Expected 1 blocked video');
+    const topbarGeom = await cdp.eval(`(() => {
+      const hero = document.getElementById('hero-card').getBoundingClientRect();
+      const topbar = document.querySelector('.topbar').getBoundingClientRect();
+      const refresh = document.getElementById('btn-refresh').getBoundingClientRect();
+      return {
+        scrollOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        topbarRightDiff: Math.round(topbar.right - hero.right),
+        rightDiff: Math.round(refresh.right - hero.right),
+      };
+    })()`);
+    assert.ok(topbarGeom.scrollOverflow <= 0, `Horizontal overflow detected: ${JSON.stringify(topbarGeom)}`);
+    assert.ok(topbarGeom.topbarRightDiff <= 1 && topbarGeom.rightDiff <= 1, `Topbar refresh button overflows hero card right edge: ${JSON.stringify(topbarGeom)}`);
     await sleep(300);
     const shot1 = join(SCREENSHOTS_DIR, 'panel_01_green.png');
     await cdp.screenshot(shot1);
@@ -367,7 +379,17 @@ async function main() {
     const shot3 = join(SCREENSHOTS_DIR, 'panel_03_red_handoff.png');
     await cdp.screenshot(shot3);
 
-    // Step 4: Click Pause, then Clear Logs -> verify logs cleared cleanly
+    // Step 4: Click Pill Toggle button ("召回浮条") -> verify API writes pill_control.json + toast
+    const pillBtnTxt = await cdp.eval(`document.getElementById('btn-pill-toggle')?.textContent?.trim()`);
+    assert.ok(pillBtnTxt === '召回浮条' || pillBtnTxt === '隐藏浮条', `Unexpected pill toggle label: ${pillBtnTxt}`);
+    await cdp.eval(`document.getElementById('btn-pill-toggle').click()`, true);
+    await cdp.waitFor(`document.getElementById('toast').textContent.includes('浮条')`);
+    const ctrlPath = join(cacheDir, 'pill_control.json');
+    assert.ok(existsSync(ctrlPath), 'Expected pill_control.json after clicking pill toggle button');
+    const ctrl = JSON.parse(readFileSync(ctrlPath, 'utf-8'));
+    assert.ok(ctrl.seq >= 1 && (ctrl.action === 'show' || ctrl.action === 'hide'));
+
+    // Step 5: Click Pause, then Clear Logs -> verify logs cleared cleanly
     await cdp.eval(`document.getElementById('btn-pause').click()`);
     const pausedAttr = await cdp.eval(`document.getElementById('btn-pause').getAttribute('aria-pressed')`);
     assert.equal(pausedAttr, 'true');

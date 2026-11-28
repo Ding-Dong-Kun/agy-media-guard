@@ -201,6 +201,18 @@
     // Logs
     renderLogs(snap.logs || []);
 
+    // Floating pill visibility button sync
+    const pillBtn = $('btn-pill-toggle');
+    if (pillBtn) {
+      const pill = snap.pill || {};
+      const isVisible = Boolean(pill.visible);
+      pillBtn.textContent = isVisible ? '隐藏浮条' : '召回浮条';
+      pillBtn.classList.toggle('is-recall', !isVisible);
+      pillBtn.title = isVisible
+        ? '点击把桌面迷你浮条隐藏到右下角系统托盘'
+        : '点击立刻在桌面重新显示迷你浮条';
+    }
+
     // Footer
     $('footer-strip').innerHTML = `
       <span>黄 ${yellowMb} MB · 红 ${redMb} MB · 压图 &gt;${cfg.max_image_mb || 1.5} MB · 拦视频 &gt;${cfg.max_video_mb || 3} MB · ${cfg.cache_retention_days || 7}天清缓存</span>
@@ -305,6 +317,24 @@
     void poll(true);
   });
 
+  $('btn-pill-toggle').addEventListener('click', async () => {
+    const isCurrentlyVisible = Boolean(latestSnapshot?.pill?.visible);
+    const nextAction = isCurrentlyVisible ? 'hide' : 'show';
+    try {
+      const res = await apiFetch('/api/pill/visibility', {
+        method: 'POST',
+        body: JSON.stringify({ action: nextAction }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const shown = data?.action === 'show';
+      showToast(shown ? '已召回桌面浮条 ✓' : '浮条已隐藏到右下角托盘');
+      await poll(true);
+    } catch {
+      showToast('切换桌面浮条失败');
+    }
+  });
+
   $('btn-pause').addEventListener('click', () => {
     paused = !paused;
     const btn = $('btn-pause');
@@ -333,7 +363,7 @@
     });
   });
 
-  void poll(true);
+  void poll(false);
   setInterval(() => {
     if (!document.hidden) void poll(false);
   }, 1500);

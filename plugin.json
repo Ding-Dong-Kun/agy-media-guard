@@ -1,6 +1,6 @@
 {
   "name": "agy-media-guard",
   "displayName": "AGY 媒体防撑爆守护（高仿 Claude 红字系统）",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "实时监测对话上下文累计媒体载荷，14 MB 亮黄灯预警、20 MB 毫秒级弹红字硬叫停并零模型秒出交接卡；大图读取前无感秒压，大视频门前硬拦截并内置 PyAV 压制切片与子代理看媒体工作流，彻底杜绝 Gemini 新模型卡死在 Working。"
 }

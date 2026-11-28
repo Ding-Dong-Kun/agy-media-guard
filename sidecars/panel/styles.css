@@ -48,19 +48,29 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+  flex: 1 1 0%;
+  overflow: hidden;
 }
 
 .shield-icon {
-  font-size: 20px;
+  font-size: 19px;
   line-height: 1;
+  flex-shrink: 0;
+}
+
+.brand-text {
+  min-width: 0;
+  overflow: hidden;
 }
 
 .brand-text h1 {
@@ -68,20 +78,33 @@ html, body {
   font-size: 14px;
   font-weight: 600;
   letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .live-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-size: 11px;
   color: var(--mg-muted);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.live-row span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .heartbeat-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
+  flex-shrink: 0;
   background: var(--mg-green);
   box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7);
   animation: heartbeat 2.2s ease-in-out infinite;
@@ -107,19 +130,49 @@ html, body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .conv-select {
-  max-width: 176px;
+  width: 102px;
+  max-width: 102px;
+  min-width: 68px;
+  flex: 0 1 102px;
   background: var(--mg-surface);
   color: var(--mg-fg);
   border: 1px solid var(--mg-border);
   border-radius: 7px;
-  padding: 4px 8px;
+  padding: 4px 4px;
   font-size: 11px;
   outline: none;
   cursor: pointer;
+}
+
+.pill-toggle-btn {
+  background: var(--mg-surface);
+  color: var(--mg-muted);
+  border: 1px solid var(--mg-border);
+  border-radius: 7px;
+  padding: 4px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.pill-toggle-btn:hover {
+  color: var(--mg-fg);
+  border-color: var(--mg-blue);
+}
+
+.pill-toggle-btn.is-recall {
+  background: var(--mg-blue-soft);
+  color: var(--mg-blue);
+  border-color: rgba(56, 189, 248, 0.45);
 }
 
 .conv-select:focus {
@@ -133,6 +186,7 @@ html, body {
   border-radius: 7px;
   width: 26px;
   height: 26px;
+  flex-shrink: 0;
   cursor: pointer;
   font-size: 13px;
   display: inline-flex;

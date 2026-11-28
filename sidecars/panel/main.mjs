@@ -10,7 +10,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve } from 'node:path';
@@ -366,6 +366,82 @@ function buildSnapshot(query = {}) {
     })),
     logs: readLogs(query?.limit || 120),
     handoffs: readHandoffs(6),
+    pill: getPillStatus(cfg),
+  };
+}
+
+function isPidAliveSafe(pid) {
+  const n = Number(pid || 0);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function getPillStatus(cfgOverride = null) {
+  const cfg = cfgOverride || loadConfig();
+  const cacheDir = getCacheDir();
+  const rt = readJsonSafe(join(cacheDir, 'pill_runtime.json'), null);
+  const lock = readJsonSafe(join(cacheDir, 'pill.lock'), null);
+  const pidFromProc = (pillProc && pillProc.exitCode === null && !pillProc.killed) ? Number(pillProc.pid || 0) : 0;
+  const pidFromFile = Number((rt && rt.pid) || (lock && lock.pid) || 0);
+  const pid = pidFromProc || pidFromFile;
+  const running = pidFromProc > 0 || (pid > 0 && isPidAliveSafe(pid));
+  const hiddenToTray = Boolean(running && rt && rt.hidden_to_tray);
+  const visible = Boolean(running && !hiddenToTray && (rt ? rt.visible !== false : true));
+  return {
+    enabled: cfg.enable_floating_pill !== false,
+    running,
+    visible,
+    hidden_to_tray: hiddenToTray,
+    tray_active: Boolean(running && rt && rt.tray_active),
+    pid: running ? pid : 0,
+  };
+}
+
+function sendPillControl(action = 'toggle', allowSpawn = true) {
+  const act = ['show', 'hide', 'toggle', 'shutdown'].includes(String(action || '').toLowerCase())
+    ? String(action).toLowerCase()
+    : 'toggle';
+  const cacheDir = getCacheDir();
+  mkdirSync(cacheDir, { recursive: true });
+  const ctrlPath = join(cacheDir, 'pill_control.json');
+  const prev = readJsonSafe(ctrlPath, { seq: 0 });
+  const nextSeq = Number(prev?.seq || 0) + 1;
+
+  const statusBefore = getPillStatus();
+  const resolvedAction = act === 'toggle'
+    ? (statusBefore.visible ? 'hide' : 'show')
+    : act;
+
+  if (resolvedAction === 'show' && allowSpawn && !statusBefore.running) {
+    reconcileFloatingPill(true);
+  }
+
+  const tmp = join(cacheDir, `pill_control.${process.pid}.tmp`);
+  writeFileSync(tmp, JSON.stringify({
+    seq: nextSeq,
+    action: resolvedAction,
+    ts: new Date().toISOString(),
+  }, null, 2), 'utf-8');
+  try {
+    renameSync(tmp, ctrlPath);
+  } catch {
+    writeFileSync(ctrlPath, readFileSync(tmp, 'utf-8'), 'utf-8');
+    try { unlinkSync(tmp); } catch {}
+  }
+  return {
+    ok: true,
+    action: resolvedAction,
+    seq: nextSeq,
+    pill: {
+      ...getPillStatus(),
+      visible: resolvedAction === 'show',
+      hidden_to_tray: resolvedAction === 'hide',
+    },
   };
 }
 
@@ -432,6 +508,17 @@ async function startStandalone(port) {
       res.end(JSON.stringify(clearLogs()));
       return;
     }
+    if (req.method === 'POST' && pathname === '/api/pill/visibility') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = body ? JSON.parse(body) : {}; } catch {}
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', ...NO_STORE });
+        res.end(JSON.stringify(sendPillControl(parsed?.action || 'toggle', false)));
+      });
+      return;
+    }
     if (req.method === 'GET' && pathname === '/favicon.ico') {
       res.writeHead(204, NO_STORE);
       res.end();
@@ -456,20 +543,15 @@ async function startStandalone(port) {
 let pillProc = null;
 let sidecarShuttingDown = false;
 
-function wasPillDismissedForThisRun() {
-  const dismissedPath = join(getCacheDir(), 'pill_dismissed.json');
-  const data = readJsonSafe(dismissedPath, null);
-  return Boolean(data && Number(data.parent_pid) === process.pid);
-}
-
 function stopFloatingPill() {
   if (!pillProc) return;
-  const proc = pillProc;
   pillProc = null;
+  // Signal graceful shutdown via pill_control.json so floating_pill.py runs Shell_NotifyIconW(NIM_DELETE)
+  // cleanly before exiting (~300ms); its parent-PID OpenProcess watchdog also guarantees exit within ~1.5s.
   try {
-    proc.kill();
+    sendPillControl('shutdown', false);
   } catch {
-    // ignore already exited
+    // fallback: parent-PID watchdog still shuts down floating_pill cleanly
   }
 }
 
@@ -496,14 +578,13 @@ function resolvePythonGuiExe() {
   return 'pythonw.exe';
 }
 
-function reconcileFloatingPill() {
+function reconcileFloatingPill(forceSpawn = false) {
   if (sidecarShuttingDown || process.env.AGY_MEDIA_GUARD_DISABLE_PILL === '1') return;
   const cfg = loadConfig();
-  if (!cfg.enable_floating_pill) {
+  if (!cfg.enable_floating_pill && !forceSpawn) {
     stopFloatingPill();
     return;
   }
-  if (wasPillDismissedForThisRun()) return;
   if (pillProc && pillProc.exitCode === null && !pillProc.killed) return;
 
   const pillScript = join(PLUGIN_ROOT, 'scripts', 'floating_pill.py');
@@ -607,6 +688,11 @@ async function startSidecarHost() {
   }), 'GET');
 
   app.api('/api/clear-logs', () => new Response(JSON.stringify(clearLogs()), {
+    contentType: 'application/json; charset=utf-8',
+    headers: NO_STORE,
+  }), 'POST');
+
+  app.api('/api/pill/visibility', (data) => new Response(JSON.stringify(sendPillControl(data?.action || 'toggle', true)), {
     contentType: 'application/json; charset=utf-8',
     headers: NO_STORE,
   }), 'POST');
