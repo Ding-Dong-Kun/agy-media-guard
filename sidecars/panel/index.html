@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>媒体护盾 · AGY Media Guard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23161b22'/%3E%3Ccircle cx='32' cy='32' r='16' fill='%2322c55e'/%3E%3C/svg%3E">
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell" id="app" data-level="green">
+    <!-- Top Status Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="shield-icon" aria-hidden="true">🛡️</span>
+        <div class="brand-text">
+          <h1>媒体护盾</h1>
+          <div class="live-row">
+            <span class="heartbeat-dot" id="heartbeat-dot" aria-hidden="true"></span>
+            <span id="live-status-text">运行中 · 实时监测</span>
+          </div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <select id="conv-select" class="conv-select" aria-label="选择监控对话" title="切换查看不同对话的水位"></select>
+        <button type="button" id="btn-refresh" class="icon-btn" title="立即刷新" aria-label="立即刷新">↻</button>
+      </div>
+    </header>
+
+    <!-- Hero Traffic-Light & Waterline Card -->
+    <section class="hero-card" id="hero-card" aria-live="polite">
+      <div class="traffic-tower" aria-label="红绿灯信号状态">
+        <span class="lamp lamp-red" id="lamp-red" title="红灯 ≥ 20 MB 硬叫停"></span>
+        <span class="lamp lamp-yellow" id="lamp-yellow" title="黄灯 ≥ 14 MB 预警"></span>
+        <span class="lamp lamp-green" id="lamp-green" title="绿灯 安全运行"></span>
+      </div>
+
+      <div class="hero-metrics">
+        <div class="hero-head">
+          <span class="status-pill" id="status-pill">绿灯 · 安全运行</span>
+          <span class="latency-chip" id="latency-chip">-- ms</span>
+        </div>
+
+        <div class="big-readout">
+          <span class="big-num" id="wire-mb-num">0.00</span>
+          <span class="big-unit">MB</span>
+          <span class="big-cap" id="red-cap-label">/ 20 MB 传输折算</span>
+        </div>
+
+        <div class="gauge-wrap" role="progressbar" aria-valuemin="0" aria-valuemax="20" aria-valuenow="0" id="gauge-wrap">
+          <div class="gauge-track">
+            <div class="gauge-fill" id="gauge-fill" style="width: 0%">
+              <span class="gauge-shimmer"></span>
+            </div>
+            <div class="gauge-marker-yellow" id="gauge-marker-yellow" style="left: 70%" title="黄灯警戒线"></div>
+          </div>
+          <div class="gauge-scale">
+            <span>0</span>
+            <span id="scale-yellow">黄灯 14 MB</span>
+            <span id="scale-red">红灯 20 MB</span>
+          </div>
+        </div>
+
+        <div class="sub-metrics">
+          <span>原始 <strong id="raw-mb-num">0.00 MB</strong></span>
+          <span class="sep">·</span>
+          <span>余量 <strong id="remain-mb-num">20.00 MB</strong></span>
+          <span class="sep">·</span>
+          <span class="model-tag" id="model-tag">待命</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Tile Lifetime Guard Counters -->
+    <section class="stats-grid" aria-label="累计防护统计">
+      <div class="stat-tile">
+        <span class="stat-label">累计巡检</span>
+        <strong class="stat-val" id="stat-checks">0</strong>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">压图省下</span>
+        <strong class="stat-val accent-green" id="stat-saved">0.0 MB</strong>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">硬拦大视频</span>
+        <strong class="stat-val accent-amber" id="stat-blocked">0</strong>
+      </div>
+      <div class="stat-tile">
+        <span class="stat-label">红灯保命</span>
+        <strong class="stat-val accent-red" id="stat-red">0</strong>
+      </div>
+    </section>
+
+    <!-- Top Media Contributors -->
+    <section class="panel-section">
+      <div class="section-head">
+        <h2>当前对话占用排行</h2>
+        <span class="section-meta" id="media-count-meta">0 项媒体</span>
+      </div>
+      <div class="media-list" id="media-list">
+        <div class="empty-hint">当前对话暂无大媒体记录（0 污染）</div>
+      </div>
+    </section>
+
+    <!-- Handoff Relay Dock -->
+    <section class="panel-section handoff-section" id="handoff-section">
+      <div class="section-head">
+        <h2>零丢失交接传承</h2>
+        <span class="section-meta" id="handoff-meta">就绪</span>
+      </div>
+      <div id="handoff-body">
+        <div class="empty-hint">撞红灯时自动秒出交接卡；平时说「帮我交接开新对话」即可生成。</div>
+      </div>
+    </section>
+
+    <!-- Real-time Foreground Event Stream -->
+    <section class="panel-section log-section">
+      <div class="section-head">
+        <h2>实时前台运行日志</h2>
+        <div class="log-controls">
+          <button type="button" class="mini-btn" id="btn-pause" aria-pressed="false">暂停</button>
+          <button type="button" class="mini-btn" id="btn-clear">清空</button>
+        </div>
+      </div>
+      <div class="filter-bar" role="tablist" aria-label="日志筛选">
+        <button type="button" class="filter-pill active" data-filter="all">全部</button>
+        <button type="button" class="filter-pill" data-filter="action">拦截与压图</button>
+        <button type="button" class="filter-pill" data-filter="alert">黄红灯</button>
+      </div>
+      <div class="log-stream" id="log-stream" role="log" aria-live="polite">
+        <div class="empty-hint">等待下一轮钩子触发…</div>
+      </div>
+    </section>
+
+    <!-- Footer Rules Strip -->
+    <footer class="footer-strip" id="footer-strip">
+      <span>黄 14 MB · 红 20 MB · 压图 &gt;1.5 MB · 拦视频 &gt;3 MB</span>
+      <span class="footer-sub">改 config.json 下轮即生效</span>
+    </footer>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

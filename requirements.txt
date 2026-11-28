@@ -1,0 +1,5 @@
+# Optional media compression & video slicing backends.
+# Even without these packages, the 14 MB / 20 MB traffic light, zero-LLM handoff card,
+# Sidecar dashboard, and desktop floating pill all work out of the box with Python stdlib.
+Pillow>=10.0.0
+av>=12.0.0

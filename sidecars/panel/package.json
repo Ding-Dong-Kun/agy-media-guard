@@ -1,0 +1,7 @@
+{
+  "name": "agy-media-guard-panel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Animated traffic-light telemetry & live log sidecar UI for agy-media-guard."
+}

@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "env": {
+    "AGY_MEDIA_GUARD_REV": "3"
+  },
+  "restart_policy": "always",
+  "display_name": "媒体护盾",
+  "description": "AGY 媒体防撑爆实时监控面板：呼吸红绿灯动效、动态水位进度条、拦截压缩实时日志流与一键交接传承。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "媒体护盾",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "媒体护盾"
+      }
+    ]
+  }
+}

@@ -1,0 +1,45 @@
+# Runtime cache & local telemetry (NEVER commit user conversation metadata)
+.cache/
+*.log
+*.tmp
+
+# Python & Node artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+node_modules/
+
+# Test screenshots & temporary artifacts
+tests/screenshots/
+_work/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Large media files (keep repository lightweight; allow plugin assets only)
+*.mp3
+*.wav
+*.flac
+*.aac
+*.ogg
+*.m4a
+*.wma
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.flv
+*.wmv
+*.webm
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.webp
+!assets/**
