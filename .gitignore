@@ -1,3 +1,11 @@
+# Secrets & environment files (NEVER commit credentials or keys)
+.env
+.env.*
+*.pem
+*.key
+*.token
+*secret*
+
 # Runtime cache & local telemetry (NEVER commit user conversation metadata)
 .cache/
 *.log
