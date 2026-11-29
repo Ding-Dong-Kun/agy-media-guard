@@ -77,17 +77,23 @@
    ❌ 错误：...\.gemini\config\plugins\agy-media-guard\agy-media-guard-main\plugin.json
    ```
 
-#### 方式三：Git 命令行克隆（适合开发者，日后更新只需 `git pull`）
+#### 方式三：官方 CLI 或 Git 命令行安装（适合开发者）
 
-**Windows (PowerShell)：**
-```powershell
-git clone https://github.com/Ding-Dong-Kun/agy-media-guard.git "$env:USERPROFILE\.gemini\config\plugins\agy-media-guard"
-```
-
-**macOS / Linux：**
+**使用 Antigravity CLI 一行直装（官方支持）：**
 ```bash
-git clone https://github.com/Ding-Dong-Kun/agy-media-guard.git ~/.gemini/config/plugins/agy-media-guard
+agy plugin install https://github.com/Ding-Dong-Kun/agy-media-guard
 ```
+
+**或者使用 Git 克隆（日后更新只需 `git pull`）：**
+
+- **Windows (PowerShell)：**
+  ```powershell
+  git clone https://github.com/Ding-Dong-Kun/agy-media-guard.git "$env:USERPROFILE\.gemini\config\plugins\agy-media-guard"
+  ```
+- **macOS / Linux：**
+  ```bash
+  git clone https://github.com/Ding-Dong-Kun/agy-media-guard.git ~/.gemini/config/plugins/agy-media-guard
+  ```
 
 ---
 
@@ -106,18 +112,20 @@ git clone https://github.com/Ding-Dong-Kun/agy-media-guard.git ~/.gemini/config/
 
 ---
 
-### 第 3 步：在 AGY 里开启插件（10 秒）
+### 第 3 步：重启生效 & 在 AGY 里查看/管理插件
 
-1. 打开（或重启一次）Antigravity，让 AGY 自动扫描新放入的插件目录。
-2. 点击左侧导航栏的 **自定义配置（Customizations）→ 插件（Plugins）**。
-3. 在列表里找到 **`AGY 媒体防撑爆守护（agy-media-guard）`**，确认开关处于 **开启（Enabled）** 状态即可立即生效。
-   > 提示：请直接在 AGY 界面开关插件，**不要手动编辑 `~/.gemini/config/config.json`**，避免与 AGY 后台配置冲突。
+- **默认自动启用**：按官方机制，放进 `~/.gemini/config/plugins/agy-media-guard/` 且 `plugin.json` 未设置 `disabled: true` 的插件**默认就是开启状态**——只需**重启一次 Antigravity**即可自动加载生效，无需手动找开关开启。
+- **如需查看状态、停用或卸载（真实界面路径）**：
+  1. 点击左侧导航栏「自动化（Automations）」下方的 **自定义配置（Customizations）**；
+  2. 点击页面右上角的分段切换器，从默认的「市场（Marketplace）」切到 **已安装（Installed）**；
+  3. 在下方的 **`Plugins`** 折叠分区里找到 **`agy-media-guard`**（装的插件超过 16 个时点 `See more / 查看更多` 展开），点击条目右侧的 **`⋮`** 菜单（或点开插件卡片）即可停用、重新启用或卸载。
+  > 提示：停用/启用请通过上述界面或 `agy plugin enable/disable` 操作，**不要手动编辑 `~/.gemini/config/config.json`**，避免与 AGY 后台配置冲突。
 
 ---
 
 ### 第 4 步：怎么一眼确认真的装好了？
 
-启用后，你会立刻看到这 **3 个真实生效信号**：
+重启 Antigravity 后，你会立刻看到这 **3 个真实生效信号**：
 1. **桌面顶部浮出迷你胶囊条**（Windows 右下角系统托盘也会多出一个绿/黄/红圆点图标，鼠标悬停浮条会自动展开监控面板）；
 2. **AGY 右侧辅助边栏**出现 **「媒体护盾」** 面板图标；
 3. **在 AGY 里新建一个对话**并发送第一条消息，对话顶部会立即出现一行 0-token 绿灯就位提示条。
@@ -127,7 +135,7 @@ git clone https://github.com/Ding-Dong-Kun/agy-media-guard.git ~/.gemini/config/
 ### 卸载与更新
 
 - **更新**：Git 克隆安装的直接进目录运行 `git pull`；ZIP 安装的关闭 AGY 后覆盖更新（注意保留你自定义的 `config.json`）。
-- **彻底卸载**：在 AGY「自定义配置 → 插件」里点击停用/卸载，或关闭 AGY 后直接删除 `~/.gemini/config/plugins/agy-media-guard` 文件夹即可——**不修改宿主任何文件，零残留**。
+- **彻底卸载**：在 AGY 左侧 **自定义配置（Customizations）→ 右上角「已安装（Installed）」→ `Plugins` 分区 → 条目右侧 `⋮` 菜单**里选择停用/卸载（或执行 `agy plugin uninstall agy-media-guard`，或关闭 AGY 后直接删除 `~/.gemini/config/plugins/agy-media-guard` 文件夹）——**不修改宿主任何文件，零残留**。
 
 ---
 
