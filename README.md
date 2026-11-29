@@ -10,11 +10,24 @@
 
 ---
 
+## 能力与安全透明声明
+
+为了让每位使用者装前放心，本插件的全部能力边界公开如下：
+
+| 维度 | 声明 |
+|---|---|
+| **包含组件** | `2` 个技能（`handoff`、`media-subagent`）· `1` 份常驻规则（`rules/AGENTS.md`）· `3` 个本地钩子（`SessionStart` / `PreInvocation` / `PreToolUse`）· `1` 个本地 Sidecar 面板（`sidecars/panel`）· `0` 个远程 MCP |
+| **宿主安全性** | **0 宿主侵入**：不修改 `app.asar`，不注入 `Antigravity.exe` 进程，不探测调试端口，不改写 `~/.gemini/config/config.json` |
+| **隐私与网络** | **纯本地运行，0 遥测上报**：所有体积统计、压图、切片与交接卡均在本机完成，不向任何第三方服务器发送对话数据 |
+| **可逆性** | 全部运行时缓存隔离在插件目录 `.cache/` 内（7 天自动清理），删掉插件目录即彻底卸载、零残留 |
+
+---
+
 ## 为什么需要它？
 
 在 AGY 中使用部分不会自动压小历史媒体的模型（如 Gemini 4 Neon）时，每次对话回调都会重传历史里累计的大图、大视频原片；一旦累计载荷逼近接口单次请求体上限，模型不会像 Claude 那样及时弹红字报错，而是容易卡死在 `Working` 无法推进。
 
-本插件通过 AGY 原生 **Hooks + Rules + Skills + Sidecar** 补齐前置校验与可视化监控，**不修改 `app.asar`，不注入 `Antigravity.exe` 宿主进程**。
+本插件通过 AGY 原生 **Hooks + Rules + Skills + Sidecar** 补齐前置校验与可视化监控。
 
 ---
 
@@ -47,7 +60,7 @@
 | **问题发现与开发版本** | Google Antigravity Desktop **`v2.35.x`**（搭配 Gemini 4 Neon） |
 | **最新实机验证版本** | Google Antigravity Desktop **`v2.36.0`**（Electron `44.9.1`，2026-11-28 实机验证） |
 | **为何仍需本插件** | 截至 `v2.36.0`，AGY 官方更新尚未针对历史大图/大视频上下文载荷提供前置压缩、大视频硬拦截切片、14 MB/20 MB 红绿灯熔断与零模型交接卡；本插件在 `v2.36.0` 下全部钩子、侧边栏、桌面迷你浮条与 Win32 系统托盘均实测兼容生效。 |
-| **未来版本兼容说明** | 若未来 Antigravity 更高版本（如 `v2.37+`）或模型服务端原生修复了媒体载荷撑爆问题，直接在 AGY 插件页关闭或删除本插件目录即可，不会对宿主留下任何残留。 |
+| **未来版本兼容说明** | 若未来 Antigravity 更高版本（如 `v2.37+`）或模型服务端原生修复了媒体载荷撑爆问题，直接停用或删除本插件目录即可，不会对宿主留下任何残留。 |
 
 ---
 
@@ -59,13 +72,16 @@
 - **Node.js 20+**（用于 AGY Sidecar 侧边栏，AGY 内置运行时已自带，无需单独安装）
 - **可选依赖**（想开启「自动压大图」和「无需外部 `ffmpeg.exe` 压视频/切片」时再装）：`Pillow`、`av`（PyAV）
 
-### 第 1 步：把插件放进 AGY 插件目录（三种方式任选其一）
+### 第 1 步：把插件装进 AGY 插件目录（四种方式任选其一）
 
 #### 方式一：最省事——直接让你的 AGY 自己帮你装（推荐小白）
 打开你的 Antigravity，直接把下面这句话发给它：
 > 帮我把这个 AGY 插件安装到我的全局插件目录 `~/.gemini/config/plugins/agy-media-guard`：`https://github.com/Ding-Dong-Kun/agy-media-guard`，安装 `requirements.txt` 依赖，并帮我检查安装目录结构是否正确（确认 `plugin.json` 直接位于该目录下）。
 
-#### 方式二：下载 ZIP 手动安装（不懂 Git 也能 1 分钟搞定）
+#### 方式二：通过 AGY Market 链接直装（已装社区插件市场的用户）
+如果你已经在 AGY 里安装了社区插件市场 **AGY Market**，直接点其顶栏的「链接添加」，粘贴本仓库地址 `https://github.com/Ding-Dong-Kun/agy-media-guard` 即可自动预检并安装。
+
+#### 方式三：下载 ZIP 手动安装（不懂 Git 也能 1 分钟搞定）
 1. 在本仓库页面点击绿色按钮 **`<> Code` → `Download ZIP`**（或点击右侧 **Releases** 下载最新的 `agy-media-guard_vX.Y.Z.zip`）。
 2. 打开本机 AGY 插件目录（若 `plugins` 文件夹不存在就手动新建一个）：
    - **Windows**：在资源管理器地址栏输入 `%USERPROFILE%\.gemini\config\plugins` 回车
@@ -77,7 +93,7 @@
    ❌ 错误：...\.gemini\config\plugins\agy-media-guard\agy-media-guard-main\plugin.json
    ```
 
-#### 方式三：官方 CLI 或 Git 命令行安装（适合开发者）
+#### 方式四：官方 CLI 或 Git 命令行安装（适合开发者）
 
 **使用 Antigravity CLI 一行直装（官方支持）：**
 ```bash
@@ -114,12 +130,12 @@ agy plugin install https://github.com/Ding-Dong-Kun/agy-media-guard
 
 ### 第 3 步：重启生效 & 在 AGY 里查看/管理插件
 
-- **默认自动启用**：按官方机制，放进 `~/.gemini/config/plugins/agy-media-guard/` 且 `plugin.json` 未设置 `disabled: true` 的插件**默认就是开启状态**——只需**重启一次 Antigravity**即可自动加载生效，无需手动找开关开启。
-- **如需查看状态、停用或卸载（真实界面路径）**：
-  1. 点击左侧导航栏「自动化（Automations）」下方的 **自定义配置（Customizations）**；
-  2. 点击页面右上角的分段切换器，从默认的「市场（Marketplace）」切到 **已安装（Installed）**；
-  3. 在下方的 **`Plugins`** 折叠分区里找到 **`agy-media-guard`**（装的插件超过 16 个时点 `See more / 查看更多` 展开），点击条目右侧的 **`⋮`** 菜单（或点开插件卡片）即可停用、重新启用或卸载。
-  > 提示：停用/启用请通过上述界面或 `agy plugin enable/disable` 操作，**不要手动编辑 `~/.gemini/config/config.json`**，避免与 AGY 后台配置冲突。
+- **默认自动启用**：按 AGY 官方机制，放进 `~/.gemini/config/plugins/agy-media-guard/` 且 `plugin.json` 未设置 `disabled: true` 的插件**默认就是开启状态**——只需**重启一次 Antigravity**即可自动加载生效，无需手动找开关开启。
+- **如需查看状态、停用或卸载（注意不是左下角「设置」）**：
+  1. 点击 AGY **左上角导航栏**、「自动化」正下方的 **自定义扩展（Customizations）**；
+  2. 点击页面右上角分段切换器，从默认的「市场（Marketplace）」切到 **已安装（Installed）**；
+  3. 在下方的 **`Plugins`** 折叠分区里找到 **`agy-media-guard`**，点击条目右侧的 **`⋮`** 菜单（或点开卡片）即可停用、重新启用或卸载。
+  > 提示：启停插件请通过上述界面或 `agy plugin enable/disable` 操作，**不要手动编辑 `~/.gemini/config/config.json`**，避免与 AGY 后台配置冲突。
 
 ---
 
@@ -135,7 +151,7 @@ agy plugin install https://github.com/Ding-Dong-Kun/agy-media-guard
 ### 卸载与更新
 
 - **更新**：Git 克隆安装的直接进目录运行 `git pull`；ZIP 安装的关闭 AGY 后覆盖更新（注意保留你自定义的 `config.json`）。
-- **彻底卸载**：在 AGY 左侧 **自定义配置（Customizations）→ 右上角「已安装（Installed）」→ `Plugins` 分区 → 条目右侧 `⋮` 菜单**里选择停用/卸载（或执行 `agy plugin uninstall agy-media-guard`，或关闭 AGY 后直接删除 `~/.gemini/config/plugins/agy-media-guard` 文件夹）——**不修改宿主任何文件，零残留**。
+- **彻底卸载**：在 AGY 左上角 **自定义扩展 → 右上角「已安装（Installed）」→ `Plugins` 分区 → 条目右侧 `⋮` 菜单**里选择停用/卸载（或执行 `agy plugin uninstall agy-media-guard`，或关闭 AGY 后直接删除 `~/.gemini/config/plugins/agy-media-guard` 文件夹）——**不修改宿主任何文件，零残留**。
 
 ---
 
@@ -190,4 +206,4 @@ python -X utf8 tests/test_floating_pill.py
 
 ## 开源协议
 
-[MIT License](LICENSE)
+[MIT License](LICENSE)   
