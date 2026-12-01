@@ -590,6 +590,111 @@ class TestAgyMediaGuardE2E(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_19_read_file_uses_actual_generic_media_size_after_overwrite(self) -> None:
+        """Regression for f6265fea: after PreToolUse overwrites huge PNG with small JPEG,
+        audit_conversation MUST count GENERIC.media actual JPEG size, NOT pre-overwrite PNG."""
+        brain = self.tmp_root / "brain_overwrite_actual"
+        logs_media = brain / ".system_generated" / "logs" / "media"
+        logs_media.mkdir(parents=True, exist_ok=True)
+        raw_dir = self.tmp_root / "raw_skyboxes"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        big1 = _make_sized_media(raw_dir / "skybox-day.png", int(7.5 * MB))
+        big2 = _make_sized_media(raw_dir / "skybox-night.png", int(6.0 * MB))
+        big3 = _make_sized_media(raw_dir / "nokron.png", int(2.5 * MB))
+
+        small1 = _make_sized_media(logs_media / "step_1_media_0.jpg", 131522)
+        small2 = _make_sized_media(logs_media / "step_2_media_0.jpg", 128867)
+        small3 = _make_sized_media(logs_media / "step_3_media_0.jpg", 326814)
+
+        tp = brain / ".system_generated" / "logs" / "transcript_full.jsonl"
+        _write_transcript(tp, [
+            {
+                "step_index": "0",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": str(big1)}},
+                    {"name": "read_file", "args": {"Path": str(big2)}},
+                    {"name": "read_file", "args": {"Path": str(big3)}},
+                ],
+            },
+            {"step_index": "1", "type": "GENERIC", "status": "DONE", "media": [{"mime_type": "image/jpeg", "uri": small1.as_uri()}]},
+            {"step_index": "2", "type": "GENERIC", "status": "DONE", "media": [{"mime_type": "image/jpeg", "uri": small2.as_uri()}]},
+            {"step_index": "3", "type": "GENERIC", "status": "DONE", "media": [{"mime_type": "image/jpeg", "uri": small3.as_uri()}]},
+        ])
+
+        res, _ = self._run_hook(self.pre_inv_cmd, {
+            "conversationId": "conv_actual_media_19",
+            "transcriptPath": str(tp),
+            "artifactDirectoryPath": str(brain),
+            "modelName": "gemini-4-neon-xhigh",
+            "lastUserInput": "继续检查天球",
+        })
+        self.assertNotEqual(res.get("terminationBehavior"), "terminate", f"False red stop on compressed reads: {res}")
+
+        live = json.loads((self.cache_dir / "live_status.json").read_text(encoding="utf-8"))
+        conv = live["conversations"]["conv_actual_media_19"]
+        self.assertEqual(conv["level"], "green")
+        self.assertEqual(conv["raw_bytes"], 131522 + 128867 + 326814)
+        self.assertEqual(conv["top_items"][0]["name"], "nokron.png")
+
+    def test_20_concurrent_update_live_status_preserves_all_savings(self) -> None:
+        """Regression for lost bytes_saved under parallel PreToolUse hooks on Windows."""
+        iso_cache = self.tmp_root / "race_cache"
+        iso_cache.mkdir(parents=True, exist_ok=True)
+        worker_code = (
+            "import os, sys; "
+            f"sys.path.insert(0, {str(PLUGIN_ROOT / 'scripts')!r}); "
+            "from common import update_live_status; "
+            "update_live_status('race_conv', None, {'images_compressed': 1, 'bytes_saved': 123456})"
+        )
+        env = os.environ.copy()
+        env["AGY_MEDIA_GUARD_CACHE_DIR"] = str(iso_cache)
+        procs = [subprocess.Popen([sys.executable, "-X", "utf8", "-c", worker_code], env=env) for _ in range(8)]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=15), 0)
+
+        live = json.loads((iso_cache / "live_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(live["stats"]["images_compressed"], 8)
+        self.assertEqual(live["stats"]["bytes_saved"], 8 * 123456)
+
+    def test_21_red_stop_retry_storm_deduplicates_handoff_and_counter(self) -> None:
+        """Regression for 944 red_stop retry storm: rapid retries on same red conv MUST still
+        terminate every time, but create only 1 handoff file and increment red_stops by 1."""
+        iso_cache = self.tmp_root / "storm_cache"
+        iso_cache.mkdir(parents=True, exist_ok=True)
+        brain = self.tmp_root / "brain_storm"
+        uu = brain / ".user_uploaded"
+        uu.mkdir(parents=True, exist_ok=True)
+        img1 = _make_sized_media(uu / "giant1.png", int(9.0 * MB))
+        img2 = _make_sized_media(uu / "giant2.png", int(7.5 * MB))
+        tp = brain / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_transcript(tp, [
+            {"step_index": "0", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>测试重试风暴</USER_REQUEST>", "media": [{"mime_type": "image/png", "uri": str(img1)}]},
+            {"step_index": "1", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>再来一张</USER_REQUEST>", "media": [{"mime_type": "image/png", "uri": str(img2)}]},
+        ])
+
+        old_cache = self.cache_dir
+        self.cache_dir = iso_cache
+        try:
+            for _ in range(5):
+                res, _ = self._run_hook(self.pre_inv_cmd, {
+                    "conversationId": "conv_storm_21",
+                    "transcriptPath": str(tp),
+                    "artifactDirectoryPath": str(brain),
+                    "modelName": "gemini-4-neon-xhigh",
+                    "lastUserInput": "继续",
+                })
+                self.assertEqual(res.get("terminationBehavior"), "terminate")
+        finally:
+            self.cache_dir = old_cache
+
+        handoffs = list((iso_cache / "handoffs").glob("handoff_conv_sto*.md"))
+        self.assertEqual(len(handoffs), 1, f"Expected 1 deduplicated handoff, got {len(handoffs)}")
+        live = json.loads((iso_cache / "live_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(live["stats"]["red_stops"], 1, f"Expected red_stops==1, got {live['stats']}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -306,30 +306,51 @@ def main() -> None:
             write_hook_stdout({})
             return
 
-        # Hard Red-Light Breaker: spawn async compression if oversized upload present + zero-LLM handoff
+        # Hard Red-Light Breaker: deduplicate rapid retry storms (same conv + wire within 15s)
+        now_ts = time.time()
+        last_red_path = Path(str(state.get("last_red_handoff_path") or "")) if state.get("last_red_handoff_path") else None
+        is_rapid_retry = (
+            int(state.get("last_red_wire", -1)) == wire_bytes
+            and (now_ts - float(state.get("last_red_ts", 0.0))) < 15.0
+            and last_red_path is not None
+            and last_red_path.is_file()
+            and bool(state.get("last_red_relay_prompt"))
+        )
+
         bg_jobs: list[dict[str, Any]] = []
-        if cfg.get("background_compress_on_red_upload", True):
-            for up_item in audit.get("oversized_recent_uploads") or []:
-                bg_jobs.append(_spawn_bg_compress(up_item, cfg))
+        if is_rapid_retry:
+            handoff_path = last_red_path
+            relay_prompt = str(state["last_red_relay_prompt"])
+            bg_jobs = state.get("last_red_bg_jobs") or []
+        else:
+            if cfg.get("background_compress_on_red_upload", True):
+                for up_item in audit.get("oversized_recent_uploads") or []:
+                    bg_jobs.append(_spawn_bg_compress(up_item, cfg))
 
-        handoff_path, relay_prompt = generate_handoff(
-            payload=payload,
-            audit=audit,
-            reason=f"媒体传输载荷 {fmt_mb(wire_bytes)} 超过红灯上限 {red_mb:g} MB",
-            bg_jobs=bg_jobs,
-        )
+            handoff_path, relay_prompt = generate_handoff(
+                payload=payload,
+                audit=audit,
+                reason=f"媒体传输载荷 {fmt_mb(wire_bytes)} 超过红灯上限 {red_mb:g} MB",
+                bg_jobs=bg_jobs,
+            )
+            state["last_red_wire"] = wire_bytes
+            state["last_red_ts"] = now_ts
+            state["last_red_handoff_path"] = str(handoff_path)
+            state["last_red_relay_prompt"] = relay_prompt
+            state["last_red_bg_jobs"] = bg_jobs
+            save_conv_state(conv_id, state)
 
-        record_telemetry(
-            "red",
-            "red_stop",
-            f"红灯叫停：传输 {fmt_mb(wire_bytes)} / {red_mb:g} MB，已秒出交接卡 {handoff_path.name}",
-            extra_snap={
-                "latest_handoff_path": str(handoff_path),
-                "latest_relay_prompt": relay_prompt,
-                "bg_jobs": bg_jobs,
-            },
-            stats_delta={"red_stops": 1},
-        )
+            record_telemetry(
+                "red",
+                "red_stop",
+                f"红灯叫停：传输 {fmt_mb(wire_bytes)} / {red_mb:g} MB，已秒出交接卡 {handoff_path.name}",
+                extra_snap={
+                    "latest_handoff_path": str(handoff_path),
+                    "latest_relay_prompt": relay_prompt,
+                    "bg_jobs": bg_jobs,
+                },
+                stats_delta={"red_stops": 1},
+            )
 
         bg_block = ""
         if bg_jobs:

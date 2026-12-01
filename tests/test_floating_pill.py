@@ -449,6 +449,29 @@ class TestFloatingPillE2E(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    def test_07_open_config_file_falls_back_to_notepad_when_unassociated(self) -> None:
+        """Regression for '改阈值' silent failure when .json has no Windows file association."""
+        from unittest import mock
+
+        sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
+        import floating_pill as fp
+
+        # Unassociated extension must return '' cleanly on Windows x64 AssocQueryStringW
+        self.assertEqual(fp.find_windows_file_assoc(".definitely_no_assoc_999"), "")
+
+        # When .json is unassociated on Windows, launch_config_editor MUST launch notepad.exe directly
+        with mock.patch.object(fp, "find_windows_file_assoc", return_value=""), \
+             mock.patch.object(fp.subprocess, "Popen") as mock_popen:
+            ok, msg = fp.launch_config_editor(self.cfg_path)
+            self.assertTrue(ok)
+            self.assertIn("记事本", msg)
+            mock_popen.assert_called_once_with(["notepad.exe", str(self.cfg_path)])
+
+        # Missing file MUST return False instead of showing a fake success toast
+        ok_missing, msg_missing = fp.launch_config_editor(self.tmp_root / "nonexistent_config.json")
+        self.assertFalse(ok_missing)
+        self.assertIn("未找到", msg_missing)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

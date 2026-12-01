@@ -192,13 +192,13 @@ agy plugin install https://github.com/Ding-Dong-Kun/agy-media-guard
 ## 自动化验证测试
 
 ```powershell
-# 1. 核心钩子、PyAV 编解码与 Sidecar API 端到端测试（18 项）
+# 1. 核心钩子、PyAV 编解码、并发锁与 Sidecar API 端到端测试（21 项）
 python -X utf8 tests/test_e2e.py
 
 # 2. 真实 Chrome 浏览器 CDP 侧边栏交互与零报错测试（4 项）
 node tests/test_panel_browser.mjs
 
-# 3. 独立桌面浮条生命周期看门狗、托盘隐藏召回、红灯唤醒与真实窗口渲染测试（6 项）
+# 3. 独立桌面浮条看门狗、托盘召回、红灯唤醒与改阈值记事本回退测试（7 项）
 python -X utf8 tests/test_floating_pill.py
 ```
 

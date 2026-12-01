@@ -6,6 +6,7 @@ Keep this module strictly stdlib-only so hot-path hooks start in ~45ms.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import unquote, urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -371,6 +372,31 @@ def audit_conversation(payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str
                 if not fpath:
                     continue
                 kind = classify_media_ext(fpath)
+                # Prefer actual loaded media bytes recorded on the completed GENERIC step
+                # (e.g. compressed JPEG after PreToolUse overwrite) instead of pre-overwrite raw file.
+                actual_media = [
+                    m for m in (res_step.get("media") or [])
+                    if isinstance(m, dict)
+                    and safe_file_size(normalize_file_path(m.get("uri") or m.get("path") or "")) > 0
+                ]
+                if actual_media:
+                    for am in actual_media:
+                        am_path = normalize_file_path(am.get("uri") or am.get("path") or "")
+                        am_mime = am.get("mime_type") or am.get("mimeType") or ""
+                        am_kind = classify_media_ext(am_path, am_mime) or kind or "image"
+                        am_sz = safe_file_size(am_path)
+                        if am_sz <= 0:
+                            continue
+                        media_items.append({
+                            "path": am_path,
+                            "name": Path(fpath).name,
+                            "kind": am_kind,
+                            "source": "read_file",
+                            "step_index": step_index,
+                            "raw_bytes": am_sz,
+                            "wire_bytes": int(round(am_sz * factor)),
+                        })
+                    continue
                 if not kind:
                     continue
                 raw_sz = safe_file_size(fpath)
@@ -506,6 +532,81 @@ def load_conv_state(conv_id: str) -> dict[str, Any]:
     return {}
 
 
+def _atomic_replace_retry(tmp: Path, dst: Path, retries: int = 12, delay: float = 0.015) -> bool:
+    """Replace dst with tmp with brief retries for transient Windows reader locks."""
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(tmp, dst)
+            return True
+        except PermissionError:
+            if attempt + 1 >= retries:
+                break
+            time.sleep(delay)
+        except Exception:
+            break
+    try:
+        tmp.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return False
+
+
+@contextlib.contextmanager
+def _cache_file_lock(lock_path: Path, timeout_sec: float = 2.0) -> Iterator[None]:
+    """Cross-process advisory file lock so concurrent hooks never drop stats updates."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = None
+    locked = False
+    try:
+        fh = open(lock_path, "a+b")
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+        deadline = time.monotonic() + max(0.2, timeout_sec)
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+        yield
+    finally:
+        if fh is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 def save_conv_state(conv_id: str, state: dict[str, Any]) -> None:
     if not conv_id:
         return
@@ -515,7 +616,7 @@ def save_conv_state(conv_id: str, state: dict[str, Any]) -> None:
     tmp = state_dir / f"{conv_id}.{os.getpid()}.tmp"
     try:
         tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
+        _atomic_replace_retry(tmp, p)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -552,7 +653,7 @@ def append_guard_log(entry: dict[str, Any], cfg: dict[str, Any]) -> None:
                 kept = lines[-max_entries:]
                 tmp = cache / f"guard.{os.getpid()}.tmp"
                 tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
-                os.replace(tmp, log_path)
+                _atomic_replace_retry(tmp, log_path)
     except Exception:
         pass
 
@@ -562,70 +663,72 @@ def update_live_status(
     conv_snapshot: dict[str, Any] | None = None,
     stats_delta: dict[str, int] | None = None,
 ) -> None:
-    """Atomically update .cache/live_status.json for the Sidecar UI dashboard."""
+    """Atomically update .cache/live_status.json for the Sidecar UI dashboard (process-locked)."""
     cache = get_cache_dir()
     status_path = cache / "live_status.json"
-    data: dict[str, Any] = {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "active_conversation_id": "",
-        "stats": {
-            "checks": 0,
-            "images_compressed": 0,
-            "bytes_saved": 0,
-            "videos_blocked": 0,
-            "yellow_alerts": 0,
-            "red_stops": 0,
-        },
-        "conversations": {},
-    }
-    try:
-        if status_path.is_file():
-            loaded = json.loads(status_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data.update(loaded)
-                if not isinstance(data.get("stats"), dict):
-                    data["stats"] = {}
-                if not isinstance(data.get("conversations"), dict):
-                    data["conversations"] = {}
-    except Exception:
-        pass
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    data["updated_at"] = now_iso
-
-    stats = data["stats"]
-    for k in ("checks", "images_compressed", "bytes_saved", "videos_blocked", "yellow_alerts", "red_stops"):
-        stats.setdefault(k, 0)
-    if stats_delta:
-        for k, v in stats_delta.items():
-            stats[k] = int(stats.get(k, 0)) + int(v)
-
-    if conv_id:
-        data["active_conversation_id"] = conv_id
-        if conv_snapshot is not None:
-            convs = data["conversations"]
-            existing = convs.get(conv_id) if isinstance(convs.get(conv_id), dict) else {}
-            merged = dict(existing)
-            merged.update(conv_snapshot)
-            merged["conversationId"] = conv_id
-            merged["updated_at"] = now_iso
-            convs[conv_id] = merged
-            # Keep most recent 25 conversations so live_status.json stays tiny
-            if len(convs) > 25:
-                sorted_ids = sorted(
-                    convs.keys(),
-                    key=lambda cid: str(convs[cid].get("updated_at", "")),
-                    reverse=True,
-                )
-                data["conversations"] = {cid: convs[cid] for cid in sorted_ids[:25]}
-
-    tmp = cache / f"live_status.{os.getpid()}.tmp"
-    try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, status_path)
-    except Exception:
+    lock_path = cache / "live_status.lock"
+    with _cache_file_lock(lock_path, timeout_sec=2.5):
+        data: dict[str, Any] = {
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "active_conversation_id": "",
+            "stats": {
+                "checks": 0,
+                "images_compressed": 0,
+                "bytes_saved": 0,
+                "videos_blocked": 0,
+                "yellow_alerts": 0,
+                "red_stops": 0,
+            },
+            "conversations": {},
+        }
         try:
-            tmp.unlink(missing_ok=True)
+            if status_path.is_file():
+                loaded = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+                    if not isinstance(data.get("stats"), dict):
+                        data["stats"] = {}
+                    if not isinstance(data.get("conversations"), dict):
+                        data["conversations"] = {}
         except Exception:
             pass
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        data["updated_at"] = now_iso
+
+        stats = data["stats"]
+        for k in ("checks", "images_compressed", "bytes_saved", "videos_blocked", "yellow_alerts", "red_stops"):
+            stats.setdefault(k, 0)
+        if stats_delta:
+            for k, v in stats_delta.items():
+                stats[k] = int(stats.get(k, 0)) + int(v)
+
+        if conv_id:
+            data["active_conversation_id"] = conv_id
+            if conv_snapshot is not None:
+                convs = data["conversations"]
+                existing = convs.get(conv_id) if isinstance(convs.get(conv_id), dict) else {}
+                merged = dict(existing)
+                merged.update(conv_snapshot)
+                merged["conversationId"] = conv_id
+                merged["updated_at"] = now_iso
+                convs[conv_id] = merged
+                # Keep most recent 25 conversations so live_status.json stays tiny
+                if len(convs) > 25:
+                    sorted_ids = sorted(
+                        convs.keys(),
+                        key=lambda cid: str(convs[cid].get("updated_at", "")),
+                        reverse=True,
+                    )
+                    data["conversations"] = {cid: convs[cid] for cid in sorted_ids[:25]}
+
+        tmp = cache / f"live_status.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            _atomic_replace_retry(tmp, status_path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
 

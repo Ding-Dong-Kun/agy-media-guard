@@ -704,11 +704,14 @@ async function startSidecarHost() {
 
   await app.run();
 
-  // Record our own sidecar PID and boot mtime so future edits self-reload cleanly via restart_policy: always
+  // Record our own sidecar PID and boot mtimes so edits to main.mjs OR floating_pill.py self-reload cleanly
   const selfFile = fileURLToPath(import.meta.url);
-  const bootMtimeMs = (() => {
-    try { return statSync(selfFile).mtimeMs; } catch { return 0; }
-  })();
+  const pillScriptFile = join(PLUGIN_ROOT, 'scripts', 'floating_pill.py');
+  const getMtime = (p) => {
+    try { return statSync(p).mtimeMs; } catch { return 0; }
+  };
+  const bootMtimeMs = getMtime(selfFile);
+  const bootPillMtimeMs = getMtime(pillScriptFile);
   try {
     const cd = getCacheDir();
     mkdirSync(cd, { recursive: true });
@@ -723,9 +726,10 @@ async function startSidecarHost() {
   const driftTimer = setInterval(() => {
     if (sidecarShuttingDown || !bootMtimeMs) return;
     try {
-      const cur = statSync(selfFile).mtimeMs;
-      if (Math.abs(cur - bootMtimeMs) > 10) {
-        console.log('[agy-media-guard] main.mjs updated on disk; exiting cleanly for AGY auto-restart');
+      const cur = getMtime(selfFile);
+      const curPill = getMtime(pillScriptFile);
+      if (Math.abs(cur - bootMtimeMs) > 10 || (bootPillMtimeMs && Math.abs(curPill - bootPillMtimeMs) > 10)) {
+        console.log('[agy-media-guard] plugin sidecar/pill script updated on disk; exiting cleanly for AGY auto-restart');
         cleanupAndExit(0);
       }
     } catch {}
