@@ -449,27 +449,54 @@ class TestFloatingPillE2E(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
-    def test_07_open_config_file_falls_back_to_notepad_when_unassociated(self) -> None:
-        """Regression for '改阈值' silent failure when .json has no Windows file association."""
-        from unittest import mock
+    def test_07_open_config_file_opens_real_visible_notepad_window(self) -> None:
+        """Zero-mock end-to-end test: launch_config_editor MUST spawn a real visible
+        Notepad window titled with config.json (never hijacked by .json IDE association)."""
+        import ctypes
 
         sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
         import floating_pill as fp
 
-        # Unassociated extension must return '' cleanly on Windows x64 AssocQueryStringW
-        self.assertEqual(fp.find_windows_file_assoc(".definitely_no_assoc_999"), "")
+        ok, msg, proc = fp.launch_config_editor(self.cfg_path)
+        self.assertTrue(ok, f"launch_config_editor failed: {msg}")
+        self.assertIn("记事本", msg)
+        self.assertIsNotNone(proc)
+        try:
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            matched_titles: list[str] = []
+            deadline = time.time() + 4.0
+            while time.time() < deadline and not matched_titles:
+                def _cb(hwnd, _lp):
+                    pid = ctypes.c_uint32(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value == proc.pid and user32.IsWindowVisible(hwnd):
+                        n = user32.GetWindowTextLengthW(hwnd)
+                        if n > 0:
+                            buf = ctypes.create_unicode_buffer(n + 1)
+                            user32.GetWindowTextW(hwnd, buf, n + 1)
+                            if self.cfg_path.name.lower() in buf.value.lower():
+                                matched_titles.append(buf.value)
+                    return True
 
-        # When .json is unassociated on Windows, launch_config_editor MUST launch notepad.exe directly
-        with mock.patch.object(fp, "find_windows_file_assoc", return_value=""), \
-             mock.patch.object(fp.subprocess, "Popen") as mock_popen:
-            ok, msg = fp.launch_config_editor(self.cfg_path)
-            self.assertTrue(ok)
-            self.assertIn("记事本", msg)
-            mock_popen.assert_called_once_with(["notepad.exe", str(self.cfg_path)])
+                user32.EnumWindows(WNDENUMPROC(_cb), 0)
+                if not matched_titles:
+                    time.sleep(0.1)
+            self.assertTrue(matched_titles, f"Expected a real visible Notepad HWND for {self.cfg_path.name}")
+        finally:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
         # Missing file MUST return False instead of showing a fake success toast
-        ok_missing, msg_missing = fp.launch_config_editor(self.tmp_root / "nonexistent_config.json")
+        ok_missing, msg_missing, proc_missing = fp.launch_config_editor(self.tmp_root / "nonexistent_config.json")
         self.assertFalse(ok_missing)
+        self.assertIsNone(proc_missing)
         self.assertIn("未找到", msg_missing)
 
 

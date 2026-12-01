@@ -1464,7 +1464,7 @@ class MediaGuardFloatingPill:
 
     def open_config_file(self) -> None:
         cfg_p = get_config_path()
-        ok, msg = launch_config_editor(cfg_p)
+        ok, msg, _proc = launch_config_editor(cfg_p)
         if ok:
             self.collapse_panel()
         self.show_toast(msg)
@@ -1574,60 +1574,32 @@ class MediaGuardFloatingPill:
         self.root.mainloop()
 
 
-def find_windows_file_assoc(ext: str) -> str:
-    """Return registered Windows executable path for ext (e.g. '.json'), or '' if unassociated."""
-    if os.name != "nt" or not ext:
-        return ""
-    try:
-        shlwapi = ctypes.windll.shlwapi
-        shlwapi.AssocQueryStringW.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_wchar_p,
-            ctypes.c_wchar_p,
-            ctypes.c_wchar_p,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        shlwapi.AssocQueryStringW.restype = ctypes.c_int32
-        ASSOCSTR_EXECUTABLE = 2
-        sz = ctypes.c_uint32(0)
-        # First call gets required buffer length in wchar_t (S_FALSE == 1 when querying size)
-        hr = shlwapi.AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, str(ext), "open", None, ctypes.byref(sz))
-        if sz.value <= 1 or hr not in (0, 1):
-            return ""
-        buf = ctypes.create_unicode_buffer(sz.value)
-        hr2 = shlwapi.AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, str(ext), "open", buf, ctypes.byref(sz))
-        if hr2 != 0:
-            return ""
-        exe = buf.value.strip()
-        low = exe.lower()
-        if not exe or low.endswith(("openwith.exe", "rundll32.exe", "shell32.dll")):
-            return ""
-        return exe
-    except Exception:
-        return ""
+def launch_config_editor(cfg_path: Path) -> tuple[bool, str, subprocess.Popen | None]:
+    """Open config.json reliably in a visible editor window.
 
-
-def launch_config_editor(cfg_path: Path) -> tuple[bool, str]:
-    """Open config.json visibly even when .json has no default Windows file association."""
+    On Windows, directly spawns System32\\notepad.exe with explicit SW_SHOWNORMAL
+    instead of relying on os.startfile('.json'), which may be hijacked by an IDE
+    launcher that fails to raise a visible window.
+    """
     if not cfg_path.is_file():
-        return False, f"未找到配置文件：{cfg_path.name}"
+        return False, f"未找到配置文件：{cfg_path.name}", None
     try:
         if os.name == "nt":
-            assoc_exe = find_windows_file_assoc(cfg_path.suffix)
-            if assoc_exe and Path(assoc_exe).is_file():
-                os.startfile(str(cfg_path))
-                return True, "已打开 config.json"
-            # Fallback to built-in Notepad so clicking '改阈值' ALWAYS opens a real editor
-            subprocess.Popen(["notepad.exe", str(cfg_path)])
-            return True, "已用记事本打开 config.json"
+            sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            notepad_exe = sys_root / "System32" / "notepad.exe"
+            cmd = [str(notepad_exe) if notepad_exe.is_file() else "notepad.exe", str(cfg_path)]
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 1  # SW_SHOWNORMAL
+            proc = subprocess.Popen(cmd, startupinfo=si, close_fds=True)
+            return True, "已用记事本打开 config.json", proc
         if sys.platform == "darwin":
-            subprocess.Popen(["open", "-t", str(cfg_path)])
-            return True, "已打开 config.json"
-        subprocess.Popen(["xdg-open", str(cfg_path)])
-        return True, "已打开 config.json"
+            proc = subprocess.Popen(["open", "-t", str(cfg_path)])
+            return True, "已打开 config.json", proc
+        proc = subprocess.Popen(["xdg-open", str(cfg_path)])
+        return True, "已打开 config.json", proc
     except Exception as exc:
-        return False, f"打开失败：{exc}"
+        return False, f"打开失败：{exc}", None
 
 
 def _capture_hwnd_pil(hwnd: int, width: int, height: int):
