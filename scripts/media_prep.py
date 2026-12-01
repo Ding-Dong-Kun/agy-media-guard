@@ -26,12 +26,47 @@ from typing import Any
 
 from common import (
     MB,
+    append_guard_log,
     file_fingerprint,
     fmt_mb,
     force_utf8_stdio,
     get_cache_dir,
     load_config,
+    update_live_status,
 )
+
+
+def _record_compression_savings(kind: str, src_path: Path, orig_bytes: int, out_bytes: int) -> None:
+    """Record bytes saved by media_prep.py (CLI or bg-compress) into live_status.json & guard.jsonl."""
+    saved = max(0, int(orig_bytes) - int(out_bytes))
+    if saved <= 0:
+        return
+    try:
+        cfg = load_config()
+        kind_cn = {"image": "图片", "video": "视频", "audio": "音频"}.get(kind, "媒体")
+        event = f"{kind}_compressed"
+        delta: dict[str, int] = {"bytes_saved": saved}
+        if kind == "image":
+            delta["images_compressed"] = 1
+        elif kind == "video":
+            delta["videos_compressed"] = 1
+        update_live_status(conv_id="", conv_snapshot=None, stats_delta=delta)
+        append_guard_log(
+            {
+                "event": event,
+                "level": "green",
+                "conversationId": "",
+                "model": "",
+                "raw_mb": round(orig_bytes / MB, 2),
+                "wire_mb": round(out_bytes / MB, 2),
+                "red_mb": float(cfg.get("red_mb", 20.0)),
+                "summary": f"压制{kind_cn} {src_path.name}：{fmt_mb(orig_bytes)} → {fmt_mb(out_bytes)}（省下 {fmt_mb(saved)}）",
+                "file": src_path.name,
+            },
+            cfg,
+        )
+    except Exception:
+        pass
 
 
 def _even(n: int) -> int:
@@ -127,12 +162,15 @@ def cmd_compress_image(
         new_size = im.size
         im.save(out_path, format="JPEG", quality=quality, optimize=True, progressive=True)
 
+    orig_b = p.stat().st_size
+    out_b = out_path.stat().st_size
+    _record_compression_savings("image", p, orig_b, out_b)
     return {
         "ok": True,
         "source": str(p.resolve()),
         "output": str(out_path.resolve()),
-        "orig_bytes": p.stat().st_size,
-        "out_bytes": out_path.stat().st_size,
+        "orig_bytes": orig_b,
+        "out_bytes": out_b,
         "orig_dim": list(orig_size),
         "out_dim": list(new_size),
     }
@@ -360,7 +398,9 @@ def cmd_compress_video(
             end_sec=end_sec,
             crf=33,
         )
-    res.update({"ok": True, "source": str(p.resolve()), "orig_bytes": p.stat().st_size})
+    orig_b = p.stat().st_size
+    res.update({"ok": True, "source": str(p.resolve()), "orig_bytes": orig_b})
+    _record_compression_savings("video", p, orig_b, int(res.get("out_bytes", 0)))
     return res
 
 
@@ -506,12 +546,15 @@ def cmd_compress_audio(src: str, out: str | None = None) -> dict[str, Any]:
             for pkt in a_out.encode():
                 out_c.mux(pkt)
 
+    orig_b = p.stat().st_size
+    out_b = out_path.stat().st_size
+    _record_compression_savings("audio", p, orig_b, out_b)
     return {
         "ok": True,
         "source": str(p.resolve()),
         "output": str(out_path.resolve()),
-        "orig_bytes": p.stat().st_size,
-        "out_bytes": out_path.stat().st_size,
+        "orig_bytes": orig_b,
+        "out_bytes": out_b,
     }
 
 

@@ -83,6 +83,8 @@ EVENT_LABELS = {
     "safe_model_bypass": "安全放",
     "force_bypass": "强放行",
     "image_compressed": "压图",
+    "video_compressed": "压视频",
+    "audio_compressed": "压音频",
     "image_raw_bypass": "原图",
     "video_denied": "拦视频",
     "audio_denied": "拦音频",

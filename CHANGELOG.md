@@ -1,5 +1,9 @@
 # 更新记录
 
+## v1.0.4 — 2026-12-02
+
+- 补齐 media_prep.py 视频/音频/后台压制的省流统计（bytes_saved）与 guard.jsonl 日志记录，侧边栏和浮条支持展示压视频/压音频事件
+
 ## v1.0.3 — 2026-12-01
 
 - Windows 改阈值直接以 SW_SHOWNORMAL 启动 System32\notepad.exe（避免被 .json IDE 关联劫持），并改为零 mock 真实窗口句柄回归测试

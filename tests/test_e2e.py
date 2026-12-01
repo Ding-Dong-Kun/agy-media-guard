@@ -695,6 +695,31 @@ class TestAgyMediaGuardE2E(unittest.TestCase):
         live = json.loads((iso_cache / "live_status.json").read_text(encoding="utf-8"))
         self.assertEqual(live["stats"]["red_stops"], 1, f"Expected red_stops==1, got {live['stats']}")
 
+    def test_22_media_prep_video_compression_updates_bytes_saved(self) -> None:
+        """Regression: media_prep.py compress-video MUST credit bytes_saved in live_status.json
+        and log video_compressed in guard.jsonl so '压缩省下' increases for video compression."""
+        iso_cache = self.tmp_root / "vsave_cache"
+        iso_cache.mkdir(parents=True, exist_ok=True)
+        out_mp4 = self.tmp_root / "vsave_out.mp4"
+        env = os.environ.copy()
+        env["AGY_MEDIA_GUARD_CACHE_DIR"] = str(iso_cache)
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(PLUGIN_ROOT / "scripts" / "media_prep.py"),
+             "compress-video", str(self.big_mp4), "--target-mb", "1.5", "--out", str(out_mp4)],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=45,
+        )
+        self.assertEqual(proc.returncode, 0, f"compress-video failed: {proc.stderr}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res.get("ok"))
+        expected_saved = max(0, int(res["orig_bytes"]) - int(res["out_bytes"]))
+        self.assertGreater(expected_saved, 0)
+
+        live = json.loads((iso_cache / "live_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(live["stats"]["bytes_saved"], expected_saved)
+        self.assertEqual(live["stats"].get("videos_compressed"), 1)
+        logs = [json.loads(l) for l in (iso_cache / "guard.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(x.get("event") == "video_compressed" for x in logs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
