@@ -720,6 +720,30 @@ class TestAgyMediaGuardE2E(unittest.TestCase):
         logs = [json.loads(l) for l in (iso_cache / "guard.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertTrue(any(x.get("event") == "video_compressed" for x in logs))
 
+    def test_23_media_prep_extract_frames_updates_bytes_saved(self) -> None:
+        """Regression: media_prep.py extract-frames MUST credit bytes_saved in live_status.json
+        and log frames_extracted in guard.jsonl so '压缩省下' increases when AI extracts keyframes."""
+        iso_cache = self.tmp_root / "fsave_cache"
+        iso_cache.mkdir(parents=True, exist_ok=True)
+        out_dir = self.tmp_root / "fsave_frames"
+        env = os.environ.copy()
+        env["AGY_MEDIA_GUARD_CACHE_DIR"] = str(iso_cache)
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(PLUGIN_ROOT / "scripts" / "media_prep.py"),
+             "extract-frames", str(self.big_mp4), "--count", "4", "--out-dir", str(out_dir)],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=45,
+        )
+        self.assertEqual(proc.returncode, 0, f"extract-frames failed: {proc.stderr}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res.get("ok"))
+        expected_saved = max(0, int(res["orig_bytes"]) - int(res["out_bytes"]))
+        self.assertGreater(expected_saved, 0)
+
+        live = json.loads((iso_cache / "live_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(live["stats"]["bytes_saved"], expected_saved)
+        logs = [json.loads(l) for l in (iso_cache / "guard.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(x.get("event") == "frames_extracted" for x in logs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

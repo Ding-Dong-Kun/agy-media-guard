@@ -85,6 +85,8 @@ EVENT_LABELS = {
     "image_compressed": "压图",
     "video_compressed": "压视频",
     "audio_compressed": "压音频",
+    "frames_extracted": "抽帧",
+    "video_sliced": "切视频",
     "image_raw_bypass": "原图",
     "video_denied": "拦视频",
     "audio_denied": "拦音频",
@@ -1150,7 +1152,7 @@ class MediaGuardFloatingPill:
         self.stat_vals: dict[str, tk.Label] = {}
         stat_specs = [
             ("checks", "累计巡检", FG_PRIMARY),
-            ("saved", "压图省下", COL_GREEN),
+            ("saved", "压缩省下", COL_GREEN),
             ("blocked", "硬拦视频", COL_YELLOW),
             ("red_stops", "红灯保命", COL_RED),
         ]

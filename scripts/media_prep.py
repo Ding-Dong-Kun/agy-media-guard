@@ -43,13 +43,15 @@ def _record_compression_savings(kind: str, src_path: Path, orig_bytes: int, out_
         return
     try:
         cfg = load_config()
-        kind_cn = {"image": "图片", "video": "视频", "audio": "音频"}.get(kind, "媒体")
-        event = f"{kind}_compressed"
-        delta: dict[str, int] = {"bytes_saved": saved}
-        if kind == "image":
-            delta["images_compressed"] = 1
-        elif kind == "video":
-            delta["videos_compressed"] = 1
+        meta = {
+            "image": ("image_compressed", "压制图片", {"images_compressed": 1}),
+            "video": ("video_compressed", "压制视频", {"videos_compressed": 1}),
+            "audio": ("audio_compressed", "压制音频", {}),
+            "frames": ("frames_extracted", "视频抽帧", {"videos_compressed": 1}),
+            "slice": ("video_sliced", "视频切片", {"videos_compressed": 1}),
+        }
+        event, action_cn, extra_delta = meta.get(kind, (f"{kind}_compressed", "压制媒体", {}))
+        delta: dict[str, int] = {"bytes_saved": saved, **extra_delta}
         update_live_status(conv_id="", conv_snapshot=None, stats_delta=delta)
         append_guard_log(
             {
@@ -60,7 +62,7 @@ def _record_compression_savings(kind: str, src_path: Path, orig_bytes: int, out_
                 "raw_mb": round(orig_bytes / MB, 2),
                 "wire_mb": round(out_bytes / MB, 2),
                 "red_mb": float(cfg.get("red_mb", 20.0)),
-                "summary": f"压制{kind_cn} {src_path.name}：{fmt_mb(orig_bytes)} → {fmt_mb(out_bytes)}（省下 {fmt_mb(saved)}）",
+                "summary": f"{action_cn} {src_path.name}：{fmt_mb(orig_bytes)} → {fmt_mb(out_bytes)}（省下 {fmt_mb(saved)}）",
                 "file": src_path.name,
             },
             cfg,
@@ -411,6 +413,7 @@ def cmd_slice_video(
     max_height: int = 720,
     fps: int = 10,
     out_dir: str | None = None,
+    record_stats: bool = True,
 ) -> dict[str, Any]:
     import av
 
@@ -442,10 +445,14 @@ def cmd_slice_video(
         )
         results.append(r)
 
+    orig_b = p.stat().st_size
+    if record_stats:
+        out_total = sum(int(r.get("out_bytes", 0)) for r in results)
+        _record_compression_savings("slice", p, orig_b, out_total)
     return {
         "ok": True,
         "source": str(p.resolve()),
-        "orig_bytes": p.stat().st_size,
+        "orig_bytes": orig_b,
         "duration_sec": round(float(total_dur), 2),
         "segments": results,
     }
@@ -509,9 +516,15 @@ def cmd_extract_frames(
                 img.save(fp, format="JPEG", quality=82, optimize=True)
                 saved.append({"path": str(fp.resolve()), "bytes": fp.stat().st_size})
 
+    orig_b = p.stat().st_size
+    out_total = sum(int(x.get("bytes", 0)) for x in saved)
+    if saved:
+        _record_compression_savings("frames", p, orig_b, out_total)
     return {
         "ok": True,
         "source": str(p.resolve()),
+        "orig_bytes": orig_b,
+        "out_bytes": out_total,
         "frames": saved,
     }
 
@@ -612,6 +625,7 @@ def cmd_bg_compress(src: str, kind: str, out_dir: str, config_path: str | None =
                     max_height=min(int(cfg.get("video_max_height", 720)), 540),
                     fps=min(int(cfg.get("video_fps", 12)), 10),
                     out_dir=str(dest / "slices"),
+                    record_stats=False,
                 )
                 outputs = [s["output"] for s in sres.get("segments", [])]
             payload = {

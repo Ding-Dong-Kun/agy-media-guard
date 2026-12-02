@@ -58,6 +58,8 @@
       image_compressed: '压图',
       video_compressed: '压视频',
       audio_compressed: '压音频',
+      frames_extracted: '抽帧',
+      video_sliced: '切视频',
       image_raw_bypass: '原图',
       video_denied: '拦视频',
       audio_denied: '拦音频',
@@ -71,7 +73,7 @@
   function matchesFilter(log) {
     if (activeFilter === 'all') return true;
     if (activeFilter === 'action') {
-      return ['image_compressed', 'video_compressed', 'audio_compressed', 'video_denied', 'audio_denied', 'pdf_denied', 'budget_denied', 'text_denied'].includes(log.event);
+      return ['image_compressed', 'video_compressed', 'audio_compressed', 'frames_extracted', 'video_sliced', 'video_denied', 'audio_denied', 'pdf_denied', 'budget_denied', 'text_denied'].includes(log.event);
     }
     if (activeFilter === 'alert') {
       return log.level === 'yellow' || log.level === 'red' || ['yellow_warn', 'red_stop', 'safe_model_bypass', 'force_bypass'].includes(log.event);
